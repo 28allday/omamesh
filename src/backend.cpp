@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLocale>
 #include <QProcess>
@@ -48,6 +49,8 @@ Backend::Backend(QObject *parent, const QString &libraryPath)
     m_quality = QSettings().value(QStringLiteral("quality"), QStringLiteral("standard")).toString();
     if (!isQuality(m_quality))
         m_quality = QStringLiteral("standard");
+    if (QSettings().value(QStringLiteral("input")).toString() == QLatin1String("drawing"))
+        m_input = QStringLiteral("drawing");
 
     QList<Job> saved = Library::load(m_libraryPath);
     for (Job &job : saved)
@@ -130,6 +133,14 @@ QString Backend::engineState() const {
 
 QString Backend::engineMessage() const {
     return m_engine->message();
+}
+
+void Backend::setInput(const QString &input) {
+    if (m_input == input || (input != QLatin1String("photo") && input != QLatin1String("drawing")))
+        return;
+    m_input = input;
+    QSettings().setValue(QStringLiteral("input"), input);
+    emit inputChanged();
 }
 
 void Backend::setQuality(const QString &quality) {
@@ -283,7 +294,7 @@ int Backend::addUrls(const QVariantList &urls) {
         if (path.isEmpty() || !QFileInfo(path).isFile()) {
             ++skipped;
         } else if (isImageFile(path)) {
-            queue(path, kDefaultSeed);
+            queue(path, kDefaultSeed, m_input == QLatin1String("drawing"));
             ++images;
         } else if (isModelFile(path)) {
             addModel(path);
@@ -307,12 +318,13 @@ int Backend::addUrls(const QVariantList &urls) {
     return added;
 }
 
-QString Backend::queue(const QString &imagePath, int seed) {
+QString Backend::queue(const QString &imagePath, int seed, bool drawing) {
     Job job;
     job.id = nextId();
     job.imagePath = QFileInfo(imagePath).absoluteFilePath();
     job.seed = seed;
     job.quality = m_quality;
+    job.drawing = drawing;
     job.created = QDateTime::currentDateTime();
     m_jobs.append(job);
     emit jobAdded(job.id);
@@ -355,13 +367,16 @@ void Backend::submit(int row) {
         return;
     }
     const Job &job = m_jobs.at(row);
-    m_engine->send({
+    QJsonObject command{
         {QStringLiteral("cmd"), QStringLiteral("generate")},
         {QStringLiteral("id"), job.id},
         {QStringLiteral("image"), job.imagePath},
         {QStringLiteral("quality"), job.quality},
         {QStringLiteral("seed"), job.seed},
-    });
+    };
+    if (job.drawing)
+        command.insert(QStringLiteral("drawing"), true);
+    m_engine->send(command);
 }
 
 void Backend::handleEvent(const QJsonObject &event) {
@@ -386,6 +401,12 @@ void Backend::handleEvent(const QJsonObject &event) {
             job.detail = QStringLiteral("%1 s · %2 GB VRAM")
                 .arg(qRound(event.value(QStringLiteral("seconds")).toDouble()))
                 .arg(event.value(QStringLiteral("vram")).toDouble(), 0, 'f', 1);
+            job.viewPaths.clear();
+            for (const QJsonValue &view : event.value(QStringLiteral("views")).toArray())
+                job.viewPaths.append(view.toString());
+            if (job.viewPaths.size() > 1)
+                job.detail = QStringLiteral("From a drawing · %1 views · %2")
+                    .arg(job.viewPaths.size()).arg(job.detail);
         });
         emit jobFinished(id);
     } else if (kind == QLatin1String("error")) {
@@ -501,7 +522,7 @@ void Backend::newTake(const QString &id) {
         setStatus(QStringLiteral("No unused seed is available for another take."));
         return;
     }
-    queue(imagePath, seed);
+    queue(imagePath, seed, m_jobs.at(row).drawing);
 }
 
 void Backend::openInBlender(const QString &id) {

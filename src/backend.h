@@ -29,6 +29,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString engineState READ engineState NOTIFY engineChanged)
     Q_PROPERTY(QString engineMessage READ engineMessage NOTIFY engineChanged)
     Q_PROPERTY(QString quality READ quality WRITE setQuality NOTIFY qualityChanged)
+    // What added pictures are: "photo", or "drawing" (a sheet with several views of one thing).
+    Q_PROPERTY(QString input READ input WRITE setInput NOTIFY inputChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(bool exporting READ exporting NOTIFY exportingChanged)
@@ -48,6 +50,8 @@ public:
     QString engineMessage() const;
     QString quality() const { return m_quality; }
     void setQuality(const QString &quality);
+    QString input() const { return m_input; }
+    void setInput(const QString &input);
     QString status() const { return m_status; }
     bool busy() const { return m_busy; }
     bool exporting() const { return m_exporter.busy(); }
@@ -108,6 +112,7 @@ signals:
     void filterChanged();
     void engineChanged();
     void qualityChanged();
+    void inputChanged();
     void statusChanged();
     void busyChanged();
     void exportingChanged();
@@ -117,7 +122,7 @@ signals:
     void failed(const QString &message);
 
 private:
-    QString queue(const QString &imagePath, int seed);
+    QString queue(const QString &imagePath, int seed, bool drawing);
     QString addModel(const QString &glbPath);
     void submit(int row);
     void handleEvent(const QJsonObject &event);
@@ -139,6 +144,7 @@ private:
     QTimer m_saveTimer;
     QString m_filter;
     QString m_quality;
+    QString m_input = QStringLiteral("photo");
     QString m_status;
     bool m_busy = false;
     int m_nextId = 1;

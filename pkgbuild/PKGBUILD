@@ -45,6 +45,7 @@ package() {
   /usr/bin/install -Dm755 engine/build-ext.sh "$engine/build-ext.sh"
   /usr/bin/install -Dm755 engine/bin/img2mesh "$engine/bin/img2mesh"
   /usr/bin/install -Dm644 engine/img2mesh.py "$engine/img2mesh.py"
+  /usr/bin/install -Dm644 engine/drawings.py "$engine/drawings.py"
   /usr/bin/install -Dm644 engine/requirements.lock "$engine/requirements.lock"
   ln -s ../share/omamesh/engine/install.sh "$pkgdir/usr/bin/omamesh-setup"
   ln -s ../share/omamesh/engine/bin/img2mesh "$pkgdir/usr/bin/img2mesh"

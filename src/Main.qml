@@ -206,6 +206,52 @@ ApplicationWindow {
                     columnSpacing: 12
                     rowSpacing: 4
 
+                    Label { text: "Input"; color: win.textColor; opacity: 0.7 }
+                    // What added pictures are. A drawing is one sheet with several views of the same
+                    // thing on it (side, top, front): the views are found and followed together.
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 36
+                        radius: 4
+                        color: "transparent"
+                        border.color: win.lineColor
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.margins: 2
+                            spacing: 2
+                            Repeater {
+                                model: [
+                                    { value: "photo", label: "Photo" },
+                                    { value: "drawing", label: "Drawing" }
+                                ]
+                                delegate: Rectangle {
+                                    id: choice
+                                    required property var modelData
+                                    readonly property bool chosen: backend.input === modelData.value
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    radius: 3
+                                    color: chosen ? Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.14)
+                                                  : "transparent"
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.RadioButton
+                                    Accessible.name: modelData.label
+                                    Accessible.checked: chosen
+                                    Keys.onSpacePressed: backend.input = modelData.value
+                                    Keys.onReturnPressed: backend.input = modelData.value
+                                    border.color: activeFocus ? win.accent : "transparent"
+                                    Label {
+                                        anchors.centerIn: parent
+                                        text: choice.modelData.label
+                                        color: win.textColor
+                                        opacity: choice.chosen ? 1.0 : 0.6
+                                    }
+                                    TapHandler { onTapped: backend.input = choice.modelData.value }
+                                }
+                            }
+                        }
+                    }
+
                     Label { text: "Quality"; color: win.textColor; opacity: 0.7 }
                     ComboBox {
                         id: qualityBox
@@ -291,6 +337,7 @@ ApplicationWindow {
                 textColor: win.textColor
                 accent: win.accent
                 imageUrl: win.current ? win.current.imageUrl : ""
+                viewUrls: win.current ? win.current.viewUrls : []
                 glbUrl: win.current ? win.current.glbUrl : ""
                 jobState: win.current ? win.current.jobState : ""
                 stage: win.current ? win.current.stage : ""

@@ -7,11 +7,15 @@ stdin, answering with JSON lines on stdout (this is what the omamesh app uses):
 
   in:  {"cmd": "generate", "id": "1", "image": "/abs/photo.jpg", "out": "/abs/dir",
         "quality": "standard", "seed": 42, "faces": 500000, "texture": 2048}
+       A drawing in place of a photo: add "drawing": true when "image" is a sheet with several views of
+       one thing on it (side, top, front), or give the views themselves as "views": ["/abs/side.png", ...].
+       "combine": "turns" (default) or "average" says how the views are followed together.
        {"cmd": "cancel", "id": "1"}
        {"cmd": "quit"}
   out: {"event": "loading"} {"event": "ready"}
        {"event": "progress", "id": "1", "stage": "Texture", "step": 3, "total": 12}
-       {"event": "done", "id": "1", "glb": "/abs/dir/photo.glb", "seconds": 41.2, "vram": 9.8}
+       {"event": "done", "id": "1", "glb": "/abs/dir/photo.glb", "seconds": 41.2, "vram": 9.8,
+        "views": []}   (for a drawing: the views found on it, cut out, as files: side, top, front)
        {"event": "error", "id": "1", "message": "..."}  {"event": "cancelled", "id": "1"}
        {"event": "fatal", "message": "..."}
 """
@@ -377,13 +381,52 @@ def cut_out(pipeline, image):
     return Image.fromarray(rgba)
 
 
+def cut_out_anywhere(pipeline):
+    """A background remover for several pictures in a row (the views on a sheet): on the GPU while there is
+    room beside the pinned models, and on the processor from then on (slower, but it cannot run out)."""
+    import torch
+    from PIL import Image
+
+    state = {"cpu": None}
+
+    def on_cpu(image):
+        if state["cpu"] is None:
+            gpu = _module(pipeline.rembg_model)
+            with _no_init():
+                copy = type(gpu)(gpu.config)
+            copy.load_state_dict({k: v.detach().cpu() for k, v in gpu.state_dict().items()})
+            state["cpu"] = copy.float().eval()
+        image = image.convert("RGB")
+        size = image.size
+        with torch.no_grad():
+            pred = state["cpu"](pipeline.rembg_model.transform_image(image).unsqueeze(0))[-1].sigmoid()[0, 0]
+        mask = Image.fromarray((pred.numpy() * 255).astype("uint8")).resize(size)
+        image.putalpha(mask)
+        return image
+
+    def cut(image):
+        if state["cpu"] is None:
+            try:
+                return cut_out(pipeline, image)
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+        return on_cpu(image)
+    return cut
+
+
 def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed=42,
              faces=500_000, texture=2048, keep_background=False, video=False,
-             on_stage=lambda stage: None):
-    """Run one image through the pipeline; returns (glb_path, seconds, peak_vram_gb)."""
+             on_stage=lambda stage: None, views=None, drawing=False, combine="turns"):
+    """Run one image through the pipeline; returns (glb_path, seconds, peak_vram_gb).
+
+    A drawing in place of a photo: `drawing=True` when the image is a sheet with several views of one thing
+    on it, or `views` = the views as separate pictures (the model is named after `image_path`). The model
+    then follows all the views together (see drawings.py)."""
     import torch
     from PIL import Image
     import o_voxel
+
+    import drawings
 
     reason = unavailable(quality)
     if reason:
@@ -397,13 +440,38 @@ def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed
 
     start = time.time()
     torch.cuda.reset_peak_memory_stats()
-    image = Image.open(image_path)
-    if not keep_background:
+    several = None
+    painted_from = None
+    pipeline.last_views = []
+    pipeline.last_fit = None
+    if drawing:
+        on_stage("Finding the views")
+        found = drawings.split_sheet(Image.open(image_path), cut_out_anywhere(pipeline))
+        if found:
+            several = [pipeline.preprocess_image(picture) for _, picture in found]
+            # the views, kept beside the model for whoever shows it
+            folder = out_dir / f"{stem}.views"
+            folder.mkdir(exist_ok=True)
+            for name, picture in found:
+                picture.save(folder / f"{name}.png")
+            pipeline.last_views = [str(folder / f"{name}.png") for name, _ in found]
+            painted_from = dict(found)
+        # (no separate views on it: an ordinary picture, handled below)
+    elif views:
         on_stage("Removing background")
-        # With transparency present, preprocess_image only crops and centres.
-        image = pipeline.preprocess_image(cut_out(pipeline, image))
-    mesh = pipeline.run(image, seed=seed, pipeline_type=QUALITY[quality],
-                        preprocess_image=False)[0]
+        several = [pipeline.preprocess_image(cut_out(pipeline, Image.open(v))) for v in views]
+    if several and len(several) > 1:
+        with drawings.together(pipeline, several, combine):
+            mesh = pipeline.run(several[0], seed=seed, pipeline_type=QUALITY[quality],
+                                preprocess_image=False)[0]
+    else:
+        image = several[0] if several else Image.open(image_path)
+        if not several and not keep_background:
+            on_stage("Removing background")
+            # With transparency present, preprocess_image only crops and centres.
+            image = pipeline.preprocess_image(cut_out(pipeline, image))
+        mesh = pipeline.run(image, seed=seed, pipeline_type=QUALITY[quality],
+                            preprocess_image=False)[0]
     mesh.simplify(16_777_216)  # nvdiffrast limit
 
     if video:
@@ -441,6 +509,15 @@ def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed
     )
     # PNG textures: WebP (EXT_texture_webp) is not readable by every viewer.
     glb.export(glb_path)
+    if painted_from:
+        on_stage("Painting from the drawing")
+        del glb
+        torch.cuda.empty_cache()
+        try:
+            pipeline.last_fit = drawings.repaint(glb_path, painted_from)
+        except Exception:                                         # the model stands as it is, with its own texture
+            traceback.print_exc()
+        glb = None
     del mesh, glb
     torch.cuda.empty_cache()
     return glb_path, time.time() - start, torch.cuda.max_memory_allocated() / 2**30
@@ -522,8 +599,11 @@ def serve(quality):
                 quality=msg.get("quality", "standard"), seed=int(msg.get("seed", 42)),
                 faces=int(msg.get("faces", 500_000)), texture=int(msg.get("texture", 2048)),
                 on_stage=lambda stage: on_step(stage, 0, 0),
+                views=[Path(v) for v in msg.get("views") or []], drawing=bool(msg.get("drawing")),
+                combine=msg.get("combine", "turns"),
             )
-            emit("done", id=job_id, glb=str(glb), seconds=round(seconds, 1), vram=round(vram, 1))
+            emit("done", id=job_id, glb=str(glb), seconds=round(seconds, 1), vram=round(vram, 1),
+                 views=getattr(pipeline, "last_views", []))
         except Cancelled:
             emit("cancelled", id=job_id)
         except QualityUnavailable as e:
@@ -555,6 +635,12 @@ def parse_args():
     p.add_argument("--video", action="store_true", help="also render a turntable .mp4")
     p.add_argument("--keep-background", action="store_true",
                    help="skip background removal (image already has transparency)")
+    p.add_argument("--drawing", action="store_true",
+                   help="each image is a sheet with several views of one thing (side, top, front)")
+    p.add_argument("--views", action="store_true",
+                   help="the images are views of ONE thing: make one model from them together")
+    p.add_argument("--combine", choices=["turns", "average"], default="turns",
+                   help="how several views are followed together (default: turns)")
     p.add_argument("--download", action="store_true",
                    help="download the models (~17 GB) and exit")
     p.add_argument("--serve", action="store_true",
@@ -591,13 +677,15 @@ def main():
     gpu, ram = resident(pipeline)
     print(f"  models: {gpu:.1f} GB kept on the GPU, {ram:.1f} GB in RAM, "
           f"loaded in {time.time() - started:.0f}s", flush=True)
-    for image_path in args.images:
+    jobs = [(args.images[0], args.images)] if args.views else [(i, None) for i in args.images]
+    for image_path, views in jobs:
         out_dir = args.out or image_path.parent
         print(f"\n{image_path.name} → {out_dir}  ({args.quality})", flush=True)
         glb, seconds, vram = generate(
             pipeline, image_path, out_dir, args.quality, args.seed, args.faces,
             args.texture, args.keep_background, args.video,
             on_stage=lambda stage: on_step(stage, 0, 0),
+            views=views, drawing=args.drawing, combine=args.combine,
         )
         print(f"\n  wrote {glb} in {seconds:.0f}s, peak VRAM {vram:.1f} GB", flush=True)
 

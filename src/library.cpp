@@ -39,6 +39,10 @@ QJsonArray toJson(const QList<Job> &jobs) {
         };
         if (job.heightMm > 0)
             object.insert(QStringLiteral("heightMm"), job.heightMm);
+        if (job.drawing) {
+            object.insert(QStringLiteral("drawing"), true);
+            object.insert(QStringLiteral("views"), QJsonArray::fromStringList(job.viewPaths));
+        }
         array.append(object);
     }
     return array;
@@ -62,6 +66,10 @@ QList<Job> fromJson(const QJsonArray &array) {
             job.rotation = QQuaternion(float(r[0].toDouble()), float(r[1].toDouble()),
                                        float(r[2].toDouble()), float(r[3].toDouble()));
         job.heightMm = object.value(QStringLiteral("heightMm")).toDouble();
+        job.drawing = object.value(QStringLiteral("drawing")).toBool();
+        for (const QJsonValue &view : object.value(QStringLiteral("views")).toArray())
+            if (QFileInfo::exists(view.toString()))
+                job.viewPaths.append(view.toString());
 
         const bool hasImage = !job.imagePath.isEmpty() && QFileInfo::exists(job.imagePath);
         const bool hasModel = !job.glbPath.isEmpty() && QFileInfo::exists(job.glbPath);
