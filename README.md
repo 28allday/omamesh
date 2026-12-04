@@ -36,7 +36,7 @@ Installing takes two steps: the app, then the 3D engine it runs.
 open a terminal with **Super + Enter** and install it:
 
 ```sh
-sudo pacman -U ~/Downloads/omamesh-0.3.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ~/Downloads/omamesh-0.3.1-1-x86_64.pkg.tar.zst
 ```
 
 Type your password when asked, and press Enter to confirm.
@@ -200,13 +200,14 @@ A drawing that shows one thing from the side, from above and from the front
   a photo. Line drawings and shaded art both work, light on dark or dark on
   light; a grid, frames, labels and dimension lines around the views are
   ignored.
-- Omamesh finds the views on the sheet and cuts each one out. The model is
-  then made from all of them together, so it has the plan of the top view
-  and the profile of the side view, not a guess at whichever the picture
-  leaves out.
-- The finished model is **painted from the drawing**: each part of the surface
-  takes its colour from the view that faces it. A part hidden behind another
-  takes the paint of what is around it.
+- Omamesh finds the views on the sheet and cuts each one out. With three
+  views the model is made twice, once from all of them together and once
+  from the side view alone, and the one that matches the drawing better is
+  kept: neither way is right for every drawing. This takes about twice as
+  long as a photo.
+- The finished model is set upright and **painted from the drawing**: each
+  part of the surface takes its colour from the view that faces it. A part
+  hidden behind another takes the paint of what is around it.
 - The views it found are shown in the corner of the viewer, where a photo
   sits, and are kept in a `.views` folder beside the model.
 
