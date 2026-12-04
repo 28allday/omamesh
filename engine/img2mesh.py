@@ -308,7 +308,13 @@ def use_quality(pipeline, quality):
             local = pipeline.model_dir / paths[name]
             config, weights = _weights(str(local) if Path(f"{local}.json").exists() else paths[name])
             # The file size is the model's size: build it where it will live.
-            device = "cuda" if weights.stat().st_size <= budget else "cpu"
+            # Built on the card a model briefly takes about twice its file's size (it is made at full
+            # width, then filled from half-width weights). On a first load there is room for that; on a
+            # reload the decoders are already there and there may not be: then it is built in RAM and
+            # moved over, which only ever needs its final size on the card.
+            size_on_disk = weights.stat().st_size
+            roomy = 2.2 * size_on_disk <= torch.cuda.mem_get_info()[0]
+            device = "cuda" if size_on_disk <= budget and roomy else "cpu"
             model = pipeline.models[name] = _load_model(config, weights, device)
         size = _size_bytes(model)
         if size <= budget:
@@ -421,47 +427,99 @@ def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed
 
     A drawing in place of a photo: `drawing=True` when the image is a sheet with several views of one thing
     on it, or `views` = the views as separate pictures (the model is named after `image_path`). The model
-    then follows all the views together (see drawings.py)."""
+    then follows the views (see drawings.py), and a sheet's model is painted from the sheet."""
     import torch
     from PIL import Image
-    import o_voxel
 
     import drawings
 
     reason = unavailable(quality)
     if reason:
         raise QualityUnavailable(reason)
-    if pipeline.quality != quality:
-        on_stage("Loading models")
-        use_quality(pipeline, quality)
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = image_path.stem if seed == 42 else f"{image_path.stem}-seed{seed}"
     glb_path = out_dir / f"{stem}.glb"
-
     start = time.time()
     torch.cuda.reset_peak_memory_stats()
-    several = None
-    painted_from = None
-    pipeline.last_views = []
-    pipeline.last_fit = None
+    pipeline.last_views, pipeline.last_fit, pipeline.last_way = [], None, None
+
+    def once(to, several=None, only=None):
+        _model(pipeline, image_path, to, quality, seed, faces, texture, keep_background, video, on_stage,
+               several, only, combine)
+
+    found = None
     if drawing:
+        if pipeline.quality != quality:
+            on_stage("Loading models")
+            use_quality(pipeline, quality)
         on_stage("Finding the views")
         found = drawings.split_sheet(Image.open(image_path), cut_out_anywhere(pipeline))
-        if found:
-            several = [pipeline.preprocess_image(picture) for _, picture in found]
-            # the views, kept beside the model for whoever shows it
-            folder = out_dir / f"{stem}.views"
-            folder.mkdir(exist_ok=True)
-            for name, picture in found:
-                picture.save(folder / f"{name}.png")
-            pipeline.last_views = [str(folder / f"{name}.png") for name, _ in found]
-            painted_from = dict(found)
-        # (no separate views on it: an ordinary picture, handled below)
+    if found:
+        # the views, kept beside the model for whoever shows it
+        folder = out_dir / f"{stem}.views"
+        folder.mkdir(exist_ok=True)
+        for name, picture in found:
+            picture.save(folder / f"{name}.png")
+        pipeline.last_views = [str(folder / f"{name}.png") for name, _ in found]
+        several = [pipeline.preprocess_image(picture) for _, picture in found]
+        if len(found) == 3:
+            # No one way of following the views is right for every drawing: all of them together can mangle a
+            # shape that the side view alone gets right, and one view alone invents what it cannot see. With
+            # a drawing to judge by, the model is made both ways, each as a whole job (so the card's memory is
+            # managed as between any two jobs), and the one that matches the three views better is kept.
+            import numpy as np
+            import trimesh
+
+            alphas = {name: np.asarray(picture.convert("RGBA"))[..., 3] for name, picture in found}
+            tries = []
+            for tag, label, only in (("side", "the side view", [0]), ("all", "all the views", None)):
+                on_stage(f"Shape from {label}")
+                trial = out_dir / f".{stem}.{tag}.glb"
+                once(trial, several, only)
+                made = trimesh.load(trial)
+                made = made.dump(concatenate=True) if isinstance(made, trimesh.Scene) else made
+                score = drawings.frame_fit(np.asarray(made.vertices), alphas, 96)[0]
+                print(f"\n  shape from {label}: matches the drawing {score / 3:.0%}", flush=True)
+                tries.append((score, label, trial))
+                del made
+            tries.sort(key=lambda t: -t[0])
+            pipeline.last_way = tries[0][1]
+            tries[0][2].replace(glb_path)
+            for _, _, trial in tries[1:]:
+                trial.unlink(missing_ok=True)
+            on_stage("Painting from the drawing")
+            torch.cuda.empty_cache()
+            try:
+                pipeline.last_fit = drawings.repaint(glb_path, dict(found))
+            except Exception:                                     # the model stands as it is, with its own texture
+                traceback.print_exc()
+        else:
+            once(glb_path, several)
     elif views:
         on_stage("Removing background")
-        several = [pipeline.preprocess_image(cut_out(pipeline, Image.open(v))) for v in views]
+        if pipeline.quality != quality:
+            use_quality(pipeline, quality)
+        once(glb_path, [pipeline.preprocess_image(cut_out(pipeline, Image.open(v))) for v in views])
+    else:
+        once(glb_path)                                             # a photo (or a sheet with no separate views)
+    torch.cuda.empty_cache()
+    return glb_path, time.time() - start, torch.cuda.max_memory_allocated() / 2**30
+
+
+def _model(pipeline, image_path, glb_path, quality, seed, faces, texture, keep_background, video, on_stage,
+           several=None, only=None, combine="turns"):
+    """One model, from one picture or from `several` prepared views (`only`: just these of them), to glb_path."""
+    import torch
+    from PIL import Image
+    import o_voxel
+
+    import drawings
+
+    if pipeline.quality != quality:
+        on_stage("Loading models")
+        use_quality(pipeline, quality)
     if several and len(several) > 1:
-        with drawings.together(pipeline, several, combine):
+        with drawings.together(pipeline, several, combine, only=only):
             mesh = pipeline.run(several[0], seed=seed, pipeline_type=QUALITY[quality],
                                 preprocess_image=False)[0]
     else:
@@ -485,7 +543,7 @@ def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed
         envmap = EnvMap(torch.tensor(cv2.cvtColor(hdri, cv2.COLOR_BGR2RGB),
                                      dtype=torch.float32, device="cuda"))
         frames = render_utils.make_pbr_vis_frames(render_utils.render_video(mesh, envmap=envmap))
-        imageio.mimsave(out_dir / f"{stem}.mp4", frames, fps=15)
+        imageio.mimsave(Path(glb_path).with_suffix(".mp4"), frames, fps=15)
 
     on_stage("Building mesh")
     if quality in PARK_BEFORE_MESH or torch.cuda.mem_get_info()[0] < MESH_FREE_GB * 2**30:
@@ -509,18 +567,8 @@ def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed
     )
     # PNG textures: WebP (EXT_texture_webp) is not readable by every viewer.
     glb.export(glb_path)
-    if painted_from:
-        on_stage("Painting from the drawing")
-        del glb
-        torch.cuda.empty_cache()
-        try:
-            pipeline.last_fit = drawings.repaint(glb_path, painted_from)
-        except Exception:                                         # the model stands as it is, with its own texture
-            traceback.print_exc()
-        glb = None
     del mesh, glb
     torch.cuda.empty_cache()
-    return glb_path, time.time() - start, torch.cuda.max_memory_allocated() / 2**30
 
 
 def download():

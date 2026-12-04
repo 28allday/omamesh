@@ -114,20 +114,97 @@ def split_sheet(image, cut):
     return [(name, v["picture"]) for name, v in zip(VIEW_NAMES, [side] + rest)]
 
 
+def _view_masks(alpha, size=64):
+    """A view's outline, stretched to a square, every way round it can lie (4 turns, each mirrored or not)."""
+    from PIL import Image
+
+    im = Image.fromarray(((np.asarray(alpha) > 127) * 255).astype(np.uint8))
+    out = []
+    for k in range(4):
+        for mirror in (False, True):
+            t = im.rotate(90 * k, expand=True)
+            if mirror:
+                t = t.transpose(Image.FLIP_LEFT_RIGHT)
+            out.append(np.asarray(t.resize((size, size), Image.BILINEAR)) > 127)
+    return out
+
+
+def frame_fit(points, alphas, size=64):
+    """Which way round a shape (points, N x 3) sits, judged against its drawing: (how well it then matches the
+    three views together, 0..3; its axes as rows: length, up, across).
+
+    The shape's own axes are not known. A model can come out turned any amount about its upright, and its
+    longest direction is not always its length (an aircraft can be as wide as it is long). So each likely
+    upright is tried (the three axes it was made on, and the three it is spread along), and about each the
+    shape is turned through half a circle in small steps; the views themselves decide."""
+    from scipy import ndimage as ndi
+
+    points = np.asarray(points, np.float64)
+    if len(points) > 40000:
+        points = points[:: len(points) // 40000 + 1]
+    middle = points.mean(0)
+    centred = points - middle
+    _, vec = np.linalg.eigh(np.cov(centred.T))
+    pictures = {k: np.array(_view_masks(alphas[k], size)) for k in VIEW_NAMES}
+    planes = {"side": (0, 1), "top": (0, 2), "front": (2, 1)}      # (across the picture, up the picture)
+
+    def score_of(frame):
+        q = centred @ frame.T
+        lo, hi = q.min(0), q.max(0)
+        q = np.clip(((q - lo) / np.maximum(hi - lo, 1e-9) * size).astype(int), 0, size - 1)
+        total = 0.0
+        for key, (a_, b_) in planes.items():
+            mask = np.zeros((size, size), bool)
+            mask[size - 1 - q[:, b_], q[:, a_]] = True
+            mask = ndi.binary_fill_holes(ndi.binary_dilation(mask))
+            both = (pictures[key] & mask).sum((1, 2))
+            either = (pictures[key] | mask).sum((1, 2))
+            total += float((both / np.maximum(either, 1)).max())
+        return total
+
+    def frame_at(upright, beside, angle):
+        along = np.cos(angle) * beside + np.sin(angle) * np.cross(upright, beside)
+        return np.array([along, upright, np.cross(along, upright)])
+
+    best = (-1.0, np.eye(3))
+    for upright in (*np.eye(3), *vec.T):
+        beside = np.cross(upright, [1.0, 0.0, 0.0])
+        if np.linalg.norm(beside) < 0.3:
+            beside = np.cross(upright, [0.0, 1.0, 0.0])
+        beside /= np.linalg.norm(beside)
+        scores = [(score_of(frame_at(upright, beside, t)), t) for t in np.radians(np.arange(0, 180, 6))]
+        top, t0 = max(scores)
+        for t in t0 + np.radians([-4, -2, 2, 4]):                  # a closer look either side of the best
+            top, t0 = max((top, t0), (score_of(frame_at(upright, beside, t)), t))
+        if top > best[0]:
+            best = (top, frame_at(upright, beside, t0))
+    return best
+
+
 @contextlib.contextmanager
-def together(pipeline, views, combine="turns"):
+def together(pipeline, views, combine="turns", alphas=None, report=None, choose=False, only=None):
     """While open, the pipeline follows all of `views` (prepared pictures), whatever picture it is handed.
 
     turns:   one view per sampling step, in turn. Every view steers the result and none can fight another
-             within a step; the safe choice.
+             within a step.
     average: every view at every step, the model's answers averaged. Fuses the views more closely, and can
-             fall apart when two views disagree about what they show (for one: drawn at different scales)."""
+             fall apart when two views disagree about what they show (for one: drawn at different scales).
+
+    With `alphas` (the outline of each view: {"side": .., "top": .., "front": ..}, views in that order) the
+    drawing is also the judge. No one way of following the views is right for every drawing: all together can
+    mangle a shape that any single view gets right, and a single view invents what it cannot see. The rough
+    shape is cheap to make, so it is made each way (the views together, and each view alone), each is matched
+    against the three outlines, and the best is the one the model is finished from. `report(text)` is told
+    which won."""
+    import torch
     from trellis2.pipelines.samplers.flow_euler import FlowEulerSampler
 
     if combine not in COMBINE:
         raise ValueError(f"combine must be one of {COMBINE}")
     one_cond, one_step = pipeline.get_cond, FlowEulerSampler._inference_model
-    turn = {"i": 0}
+    rough = pipeline.sample_sparse_structure
+    # `only`: follow just these views (by position) while open, e.g. [0] for the first alone
+    state = {"i": 0, "use": list(only) if only else list(range(len(views)))}
 
     def all_cond(image, resolution, include_neg_cond=True):
         c = one_cond(views, resolution, include_neg_cond)
@@ -138,26 +215,50 @@ def together(pipeline, views, combine="turns"):
     def many_step(self, model, x_t, t, cond=None, **kwargs):
         if cond is None or cond.shape[0] <= x_t.shape[0]:
             return one_step(self, model, x_t, t, cond, **kwargs)
-        if combine == "turns":
-            i = turn["i"] % cond.shape[0]
-            turn["i"] += 1
+        use = state["use"]
+        if combine == "turns" or len(use) == 1:
+            i = use[state["i"] % len(use)]
+            state["i"] += 1
             return one_step(self, model, x_t, t, cond[i:i + 1], **kwargs)
         total = None
-        for i in range(cond.shape[0]):
+        for i in use:
             pred = one_step(self, model, x_t, t, cond[i:i + 1], **kwargs)
             total = pred if total is None else total + pred
-        return total / cond.shape[0]
+        return total / len(use)
+
+    def best_rough(*args, **kwargs):
+        ways = [("the views together", list(range(len(views))))]
+        ways += [(f"the {name} view", [i]) for i, name in enumerate(VIEW_NAMES[:len(views)])]
+        cpu, gpu = torch.get_rng_state(), torch.cuda.get_rng_state()
+        best = None
+        for label, use in ways:
+            torch.set_rng_state(cpu)
+            torch.cuda.set_rng_state(gpu)                         # (the same start for each, so only the way differs)
+            state["use"], state["i"] = use, 0
+            coords = rough(*args, **kwargs)
+            score = frame_fit(coords[:, 1:4].float().cpu().numpy(), alphas)[0] if len(coords) else -1.0
+            if report:
+                report(f"rough shape from {label}: matches the drawing {score / 3:.0%}")
+            if best is None or score > best[0]:
+                best = (score, label, use, coords)
+        score, label, use, coords = best
+        state["use"], state["i"] = use, 0
+        if report:
+            report(f"shape taken from {label}")
+        return coords
 
     pipeline.get_cond = all_cond
     FlowEulerSampler._inference_model = many_step
+    # NOT USED YET: judged on the rough shape (a 32-cell grid) the ways come out too close to call, and on the
+    # F-4 sheet it picked the wrong one. Kept for when the judge is better; `choose` turns it on.
+    if choose and alphas and len(views) == len(VIEW_NAMES) and all(k in alphas for k in VIEW_NAMES):
+        pipeline.sample_sparse_structure = best_rough
     try:
         yield
     finally:
-        del pipeline.get_cond                                      # back to the class's own method
+        del pipeline.get_cond                                      # back to the class's own methods
+        pipeline.__dict__.pop("sample_sparse_structure", None)
         FlowEulerSampler._inference_model = one_step
-
-
-_repaint_tools = None
 
 
 def _outline(ctx, v, f, a, b, size):
@@ -259,19 +360,34 @@ def repaint(glb_path, pictures, least_fit=0.45):
     T = old.size[0]
     ctx = dr.RasterizeCudaContext()
 
-    # the model's own axes: up is Y (glTF); of the other two, the longer is its length
-    up = 1
-    length = 0 if np.ptp(v[:, 0]) >= np.ptp(v[:, 2]) else 2
-    width = 2 - length
+    # The model's own axes. It is not always made standing square: it can come out turned or tilted, and then
+    # no view lines up with it. Which way round it sits is decided by the views themselves (frame_fit).
+    # The model is then SET SQUARE (length along X, up along Y), so it also stands upright when it is opened.
     S = 1024
     pictures = {k: im.convert("RGBA") for k, im in pictures.items()}
     if not all(k in pictures for k in VIEW_NAMES):
         return None
-    fits = {
-        "side": _best_fit(_outline(ctx, v, f, length, up, (S // 4, S)), pictures["side"]),
-        "top": _best_fit(_outline(ctx, v, f, length, width, (S // 4, S)), pictures["top"]),
-        "front": _best_fit(_outline(ctx, v, f, width, up, (S // 2, S // 2)), pictures["front"]),
-    }
+    length, up, width = 0, 1, 2
+    middle = v.mean(0)
+    _, frame = frame_fit(v, {k: np.asarray(pictures[k])[..., 3] for k in VIEW_NAMES})
+
+    def fitted(frame):
+        vv = (v - middle) @ frame.T
+        return {
+            "side": _best_fit(_outline(ctx, vv, f, length, up, (S // 4, S)), pictures["side"]),
+            "top": _best_fit(_outline(ctx, vv, f, length, width, (S // 4, S)), pictures["top"]),
+            "front": _best_fit(_outline(ctx, vv, f, width, up, (S // 2, S // 2)), pictures["front"]),
+        }
+
+    fits = fitted(frame)
+    if fits["side"][0] == 2:                                      # the side view only fits upside down: it IS upside down
+        frame = np.array([frame[0], -frame[1], -frame[2]])
+        fits = fitted(frame)
+    turn = np.eye(4)
+    turn[:3, :3] = frame
+    turn[:3, 3] = -frame @ middle
+    mesh.apply_transform(turn)
+    v, n = np.asarray(mesh.vertices, np.float64), np.asarray(mesh.vertex_normals, np.float64)
     if min(fit[2] for fit in fits.values()) < least_fit:
         return None                                               # the model is not the drawing's shape: leave it
 
