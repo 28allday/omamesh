@@ -2,7 +2,8 @@
 
 Turn photos into textured 3D models on your own computer. Drop a photo in,
 and a few seconds to a few minutes later it is a model you can turn around,
-check, resize and export for Blender, a game engine or a 3D printer. Nothing
+check, resize and export for Blender, a game engine or a 3D printer. A
+[drawing](#from-a-drawing) with side, top and front views works too. Nothing
 is uploaded anywhere: the model, Microsoft's
 [TRELLIS.2](https://github.com/microsoft/TRELLIS.2), runs on your graphics
 card.
@@ -35,7 +36,7 @@ Installing takes two steps: the app, then the 3D engine it runs.
 open a terminal with **Super + Enter** and install it:
 
 ```sh
-sudo pacman -U ~/Downloads/omamesh-0.2.4-1-x86_64.pkg.tar.zst
+sudo pacman -U ~/Downloads/omamesh-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
 Type your password when asked, and press Enter to confirm.
@@ -190,6 +191,36 @@ height, or 100 mm tall if none is set. Exporting and **Open in Blender** need
 | `?` | Keyboard shortcuts |
 | `Ctrl+Q` | Quit |
 
+### From a drawing
+
+A drawing that shows one thing from the side, from above and from the front
+(a three-view, a blueprint, a concept sheet) can take the place of a photo.
+
+- Set **Input** to **Drawing**, below the list, and add the sheet as you would
+  a photo. Line drawings and shaded art both work, light on dark or dark on
+  light; a grid, frames, labels and dimension lines around the views are
+  ignored.
+- Omamesh finds the views on the sheet and cuts each one out. The model is
+  then made from all of them together, so it has the plan of the top view
+  and the profile of the side view, not a guess at whichever the picture
+  leaves out.
+- The finished model is **painted from the drawing**: each part of the surface
+  takes its colour from the view that faces it. A part hidden behind another
+  takes the paint of what is around it.
+- The views it found are shown in the corner of the viewer, where a photo
+  sits, and are kept in a `.views` folder beside the model.
+
+What to expect:
+
+- The views should be square-on and of the same thing. Three views give the
+  best result; with two, the third side is the model's guess.
+- Light and shadow drawn on the sheet become part of the paint.
+- A small view (often the front) is stretched over the surfaces that face it,
+  and can look soft or streaky there.
+- This is new. It was made and checked on an NVIDIA card; on a Radeon the
+  model is still made from the views, but the painting step may be skipped
+  and the model keeps the texture it was made with.
+
 ## Command line
 
 The engine also works on its own, with no window:
@@ -201,6 +232,13 @@ img2mesh -q high -s 7 photo.png    # best quality, a different take
 ```
 
 (On a Radeon with less than 20 GB, use `-q standard` for the best quality.)
+
+For a drawing:
+
+```sh
+img2mesh --drawing sheet.jpg              # a sheet with side, top and front views
+img2mesh --views side.png top.png front.png   # the views as separate pictures: one model
+```
 
 Other options: `--seed` for a different take, `--faces` and `--texture` for
 the size of the output, `--video` for a turntable clip, `--keep-background` for
@@ -247,6 +285,7 @@ explanation on other cards.
 | Where | What |
 |---|---|
 | Beside each photo | The models (`.glb`), takes, snapshots and exports |
+| Beside each drawing | The same, and a `.views` folder with the views found on it |
 | `~/.local/share/omamesh/library.json` | The list of models |
 | `~/.config/omamesh/` | Window and viewer settings |
 | `~/.local/share/omamesh/engine/` | The engine: its Python, toolchain, model weights and setup log |
