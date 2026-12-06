@@ -78,9 +78,10 @@ MODELS = {
 # only while they fit beside it, the rest wait in RAM between stages.
 HEADROOM_GB = {"draft": 2.0, "standard": 3.5, "high": 4.5}
 # Under ROCm, MIOpen's convolutions give the background remover (BiRefNet)
-# 3.9 GB of working memory at its 1024x1024 input, so every quality leaves
-# at least this much free there.
-ROCM_MIN_HEADROOM_GB = 4.5
+# 4 GB of working memory at its 1024x1024 input, and it wants the last 2.25 GB
+# of that in one piece, so every quality leaves at least this much free there.
+# (4.5 was 0.3 GB short for a full 1024 picture on a 16 GB Radeon.)
+ROCM_MIN_HEADROOM_GB = 5.5
 # Decoding and mesh building need more than that headroom, more so if something
 # else is using the GPU. The samplers are finished by then, so they are dropped
 # (the next job reads them back from disk in a few seconds); at 1024+, or when
@@ -206,9 +207,9 @@ def load_pipeline(on_step, quality):
             import torch
             try:
                 return stage(*args, **kwargs)
-            except torch.OutOfMemoryError:
-                pass                                              # (retried below: an exception being handled
-            on_step("Making room", 0, 0)                          #  holds on to the memory it ran out of)
+            except torch.OutOfMemoryError as e:                   # (retried below: an exception being handled
+                print(f"img2mesh: {name}: {str(e)[:200]}", file=sys.stderr)   # holds on to the memory it ran
+            on_step("Making room", 0, 0)                          #  out of)
             _park(pipeline)
             gc.collect()
             torch.cuda.empty_cache()
@@ -227,17 +228,107 @@ def load_pipeline(on_step, quality):
 
 def _pin(model):
     """Keep a model on the GPU: the pipeline's offloading calls .cpu() on it after each use."""
+    _unshelve(model)
     model.cuda()
     model.cpu = lambda *_, **__: model
 
 
+# A model that waits in RAM between its stages costs RAM its own size, and the set is 11 GB at Draft: more
+# than a 16 GB machine has to spare, which then swaps without end. On such a machine a model waits on DISK
+# instead: its weights are let go (their shapes are kept), and read back onto the card when its stage comes.
+# Reading one back takes a few seconds; nothing is ever in RAM for longer than that.
+SPARE_RAM_GB = 4.0
+
+
+def _ram_free_bytes():
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 1 << 62                                                # cannot tell: behave as if there is plenty
+
+
+def _shelved(model):
+    return "shelf" in model.__dict__
+
+
+def _shelve(model):
+    """Let a model's weights go, to be read back from its file when it is next moved to the card."""
+    import torch
+    from safetensors import safe_open
+
+    if _shelved(model):
+        return
+    model.__dict__.pop("cpu", None)                               # (no longer pinned)
+    with safe_open(model.weights_file, "pt") as file:
+        model.shelf = set(file.keys())                            # what can be read back, and so let go
+    _empty(model)
+    kind = type(model)
+
+    def to(*args, **kwargs):
+        _fill(model, torch._C._nn._parse_to(*args, **kwargs)[0] or "cuda")
+        return kind.to(model, *args, **kwargs)
+
+    def cuda(*_, **__):
+        _fill(model, "cuda")
+        return kind.cuda(model)
+
+    def empty(*_, **__):
+        _empty(model)
+        return model
+
+    model.to, model.cuda, model.cpu = to, cuda, empty
+
+
+def _empty(model):
+    import torch
+
+    for prefix, module in model.named_modules():
+        for key, value in module._parameters.items():
+            if value is not None and not value.is_meta and (f"{prefix}.{key}" if prefix else key) in model.shelf:
+                module._parameters[key] = torch.nn.Parameter(value.data.to("meta"), requires_grad=False)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _fill(model, device):
+    """Read a shelved model's weights from its file straight onto `device`, each in the dtype it had."""
+    import torch
+    from safetensors.torch import load_file
+
+    if not any(p.is_meta for p in model.parameters()):
+        return
+    weights = load_file(model.weights_file)                       # (mapped, not copied: straight to `device`
+    for prefix, module in model.named_modules():
+        for key, value in module._parameters.items():
+            if value is None or not value.is_meta:
+                continue
+            name = f"{prefix}.{key}" if prefix else key
+            module._parameters[key] = torch.nn.Parameter(
+                weights.pop(name).to(device=device, dtype=value.dtype), requires_grad=False)   # is 30x slower)
+    del weights
+
+
+def _unshelve(model):
+    """Back to an ordinary model, with its weights on the card."""
+    if not _shelved(model):
+        return
+    _fill(model, "cuda")
+    for name in ("shelf", "to", "cuda", "cpu"):
+        model.__dict__.pop(name, None)
+
+
 def _unpin(model):
+    if _shelved(model):
+        return
     model.__dict__.pop("cpu", None)
     model.cpu()
 
 
 def _pinned(model):
-    return "cpu" in model.__dict__
+    return "cpu" in model.__dict__ and not _shelved(model)
 
 
 def _module(model):
@@ -346,6 +437,7 @@ def use_quality(pipeline, quality):
             roomy = 2.2 * size_on_disk <= torch.cuda.mem_get_info()[0]
             device = "cuda" if size_on_disk <= budget and roomy else "cpu"
             model = pipeline.models[name] = _load_model(config, weights, device)
+            model.weights_file = weights                          # (to read it back from: see _shelve)
         size = _size_bytes(model)
         if size <= budget:
             if not _pinned(model):
@@ -353,6 +445,8 @@ def use_quality(pipeline, quality):
             budget -= size
         elif _pinned(model):
             _unpin(model)
+        elif _shelved(model):
+            pass         # waits on disk; read back for its stage
         elif next(_module(model).parameters()).is_cuda:
             model.cpu()  # built on the GPU but no longer fits beside the others
     pipeline.quality = quality
@@ -372,17 +466,27 @@ def _drop_samplers(pipeline):
 
 
 def _park(pipeline):
-    for model in [*pipeline.models.values(), pipeline.image_cond_model, pipeline.rembg_model]:
+    """Take every model off the card, to wait in RAM, or on disk when RAM has no room for them (see _shelve)."""
+    helpers = [pipeline.image_cond_model, pipeline.rembg_model]
+    models = [m for m in pipeline.models.values() if not _shelved(m)]
+    coming = sum(_size_bytes(m) for m in [*models, *helpers] if _pinned(m))
+    if _ram_free_bytes() - coming < SPARE_RAM_GB * 2**30:
+        for model in models:
+            if hasattr(model, "weights_file"):
+                _shelve(model)
+    for model in [*pipeline.models.values(), *helpers]:
         if _pinned(model):
             _unpin(model)
     pipeline.quality = None
+    _trim_ram()
 
 
 def resident(pipeline):
     """Where the models are, for logs: (GB pinned on the GPU, GB waiting in RAM)."""
     everything = [*pipeline.models.values(), pipeline.image_cond_model, pipeline.rembg_model]
     on_gpu = sum(_size_bytes(m) for m in everything if _pinned(m))
-    return on_gpu / 2**30, (sum(map(_size_bytes, everything)) - on_gpu) / 2**30
+    in_ram = sum(_size_bytes(m) for m in everything if not _pinned(m) and not _shelved(m))
+    return on_gpu / 2**30, in_ram / 2**30
 
 
 # Separate bits of the cut-out smaller than this share of the main object are
@@ -488,7 +592,8 @@ def _model(pipeline, image_path, glb_path, quality, seed, faces, texture, keep_b
 
     try:
         mesh = run()
-    except torch.OutOfMemoryError:
+    except torch.OutOfMemoryError as e:
+        print(f"img2mesh: {str(e)[:200]}", file=sys.stderr)
         mesh = None                                               # (retried below, once the failure is let go)
     if mesh is None:
         # The stages make room for themselves (load_pipeline); this is for what is left, decoding: the whole

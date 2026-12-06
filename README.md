@@ -36,7 +36,7 @@ Installing takes two steps: the app, then the 3D engine it runs.
 open a terminal with **Super + Enter** and install it:
 
 ```sh
-sudo pacman -U ~/Downloads/omamesh-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ~/Downloads/omamesh-0.4.1-1-x86_64.pkg.tar.zst
 ```
 
 Type your password when asked, and press Enter to confirm.
@@ -237,8 +237,10 @@ What to expect:
   speckled. Omamesh notices and draws it again by itself.
 - The picture model keeps about 17 GB in memory while it works. Close other
   large programs first.
-- This is new. It was made and checked on an NVIDIA card (RTX 5060 Ti
-  16 GB); on a Radeon it has not been tried yet.
+- This is new. It was made on an NVIDIA card (RTX 5060 Ti 16 GB) and checked
+  on a Radeon RX 9060 XT 16 GB in a machine with 16 GB of memory: there a
+  picture takes about a minute, and the model from it the same time as from
+  a photo.
 
 ## Command line
 
