@@ -22,6 +22,7 @@
 namespace {
 constexpr int kDefaultSeed = 42;
 constexpr int kSaveDelayMs = 300;
+constexpr int kMaxPictureReferences = 4;
 // STL has no units; slicers read millimetres. Without a set height a model
 // would come out the size of its glTF box (about 1 mm), so give it one.
 constexpr double kDefaultPrintHeightMm = 100.0;
@@ -43,14 +44,17 @@ QString outputStem(const QString &imagePath) {
 Backend::Backend(QObject *parent, const QString &libraryPath)
     : QObject(parent),
       m_chooser(new PortalFileChooser(this)),
+      m_refChooser(new PortalFileChooser(this)),
       m_saver(new PortalFileChooser(this)),
       m_engine(new Engine(this)),
+      m_painter(new Engine(this, Engine::Kind::Pictures)),
       m_libraryPath(libraryPath.isEmpty() ? Library::defaultPath() : libraryPath) {
     m_quality = QSettings().value(QStringLiteral("quality"), QStringLiteral("standard")).toString();
     if (!isQuality(m_quality))
         m_quality = QStringLiteral("standard");
-    if (QSettings().value(QStringLiteral("input")).toString() == QLatin1String("drawing"))
-        m_input = QStringLiteral("drawing");
+    const QString input = QSettings().value(QStringLiteral("input")).toString();
+    if (input == QLatin1String("describe"))
+        m_input = input;
 
     QList<Job> saved = Library::load(m_libraryPath);
     for (Job &job : saved)
@@ -77,6 +81,12 @@ Backend::Backend(QObject *parent, const QString &libraryPath)
             list.append(url);
         addUrls(list);
     });
+    connect(m_refChooser, &PortalFileChooser::selectedMany, this, [this](const QList<QUrl> &urls) {
+        QVariantList list;
+        for (const QUrl &url : urls)
+            list.append(url);
+        addPictureReferences(list);
+    });
     connect(m_saver, &PortalFileChooser::selected, this, [this](const QUrl &url) {
         const int row = m_jobs.rowOf(m_pendingExport.id);
         if (row < 0 || !url.isLocalFile())
@@ -88,7 +98,7 @@ Backend::Backend(QObject *parent, const QString &libraryPath)
         setStatus(QStringLiteral("Exporting %1…").arg(QFileInfo(destination).fileName()));
         m_exporter.start(m_jobs.at(row).glbPath, destination, m_pendingExport.options);
     });
-    for (PortalFileChooser *chooser : {m_chooser, m_saver}) {
+    for (PortalFileChooser *chooser : {m_chooser, m_refChooser, m_saver}) {
         connect(chooser, &PortalFileChooser::failed, this, [this](const QString &message) {
             setStatus(message);
             emit failed(message);
@@ -106,6 +116,11 @@ Backend::Backend(QObject *parent, const QString &libraryPath)
     });
     connect(m_engine, &Engine::received, this, &Backend::handleEvent);
     connect(m_engine, &Engine::lost, this, &Backend::failPending);
+    connect(m_painter, &Engine::received, this, &Backend::handlePictureEvent);
+    connect(m_painter, &Engine::stateChanged, this, [this] {
+        if (m_painter->state() == Engine::State::Failed && m_pictureState == QLatin1String("working"))
+            setPicture(QStringLiteral("failed"), m_painter->message());
+    });
 }
 
 Backend::~Backend() {
@@ -136,7 +151,8 @@ QString Backend::engineMessage() const {
 }
 
 void Backend::setInput(const QString &input) {
-    if (m_input == input || (input != QLatin1String("photo") && input != QLatin1String("drawing")))
+    static const QStringList kinds{QStringLiteral("photo"), QStringLiteral("describe")};
+    if (m_input == input || !kinds.contains(input))
         return;
     m_input = input;
     QSettings().setValue(QStringLiteral("input"), input);
@@ -294,7 +310,7 @@ int Backend::addUrls(const QVariantList &urls) {
         if (path.isEmpty() || !QFileInfo(path).isFile()) {
             ++skipped;
         } else if (isImageFile(path)) {
-            queue(path, kDefaultSeed, m_input == QLatin1String("drawing"));
+            queue(path, kDefaultSeed);
             ++images;
         } else if (isModelFile(path)) {
             addModel(path);
@@ -318,13 +334,12 @@ int Backend::addUrls(const QVariantList &urls) {
     return added;
 }
 
-QString Backend::queue(const QString &imagePath, int seed, bool drawing) {
+QString Backend::queue(const QString &imagePath, int seed) {
     Job job;
     job.id = nextId();
     job.imagePath = QFileInfo(imagePath).absoluteFilePath();
     job.seed = seed;
     job.quality = m_quality;
-    job.drawing = drawing;
     job.created = QDateTime::currentDateTime();
     m_jobs.append(job);
     emit jobAdded(job.id);
@@ -360,6 +375,12 @@ void Backend::submit(int row) {
         job.step = job.total = 0;
     });
     refreshBusy();
+    // One graphics card does not hold the picture model and the 3D models together.
+    if (m_painter->running()) {
+        m_painter->stop();
+        if (m_pictureState == QLatin1String("working"))
+            setPicture(QStringLiteral("idle"));
+    }
     if (!m_engine->ensureStarted(m_jobs.at(row).quality)) {
         // Repeated startup failures need not change the engine's state, so
         // stateChanged alone cannot mark newly queued/retried jobs failed.
@@ -374,8 +395,6 @@ void Backend::submit(int row) {
         {QStringLiteral("quality"), job.quality},
         {QStringLiteral("seed"), job.seed},
     };
-    if (job.drawing)
-        command.insert(QStringLiteral("drawing"), true);
     m_engine->send(command);
 }
 
@@ -401,12 +420,6 @@ void Backend::handleEvent(const QJsonObject &event) {
             job.detail = QStringLiteral("%1 s · %2 GB VRAM")
                 .arg(qRound(event.value(QStringLiteral("seconds")).toDouble()))
                 .arg(event.value(QStringLiteral("vram")).toDouble(), 0, 'f', 1);
-            job.viewPaths.clear();
-            for (const QJsonValue &view : event.value(QStringLiteral("views")).toArray())
-                job.viewPaths.append(view.toString());
-            if (job.viewPaths.size() > 1)
-                job.detail = QStringLiteral("From a drawing · %1 views · %2")
-                    .arg(job.viewPaths.size()).arg(job.detail);
         });
         emit jobFinished(id);
     } else if (kind == QLatin1String("error")) {
@@ -421,6 +434,194 @@ void Backend::handleEvent(const QJsonObject &event) {
         });
     }
     refreshBusy();
+}
+
+QString Backend::picturesDir() {
+    // $OMAMESH_PICTURES names another folder (the tests use it).
+    const QString named = qEnvironmentVariable("OMAMESH_PICTURES");
+    if (!named.isEmpty())
+        return named;
+    const QString pictures = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    return QDir(pictures.isEmpty() ? QDir::homePath() : pictures).filePath(QStringLiteral("Omamesh"));
+}
+
+QUrl Backend::pictureUrl() const {
+    return m_pictureSteps.isEmpty() ? QUrl() : QUrl::fromLocalFile(m_pictureSteps.constLast().path);
+}
+
+QStringList Backend::pictureChanges() const {
+    return m_pictureSteps.isEmpty() ? QStringList() : m_pictureSteps.constLast().changes;
+}
+
+QVariantList Backend::pictureReferences() const {
+    QVariantList urls;
+    urls.reserve(m_pictureRefs.size());
+    for (const QString &path : m_pictureRefs)
+        urls.append(QUrl::fromLocalFile(path));
+    return urls;
+}
+
+void Backend::openReferenceDialog() {
+    QStringList patterns;
+    for (const QString &suffix : kImageSuffixes)
+        patterns << QStringLiteral("*.") + suffix << QStringLiteral("*.") + suffix.toUpper();
+    m_refChooser->openFile(QStringLiteral("Add reference images"), QStringLiteral("Images"), patterns, true);
+}
+
+int Backend::addPictureReferences(const QVariantList &urls) {
+    if (m_pictureState == QLatin1String("working"))
+        return 0;
+    int added = 0;
+    for (const QVariant &value : urls) {
+        if (m_pictureRefs.size() >= kMaxPictureReferences)
+            break;
+        const QUrl url = value.toUrl();
+        const QString path = url.isLocalFile() ? url.toLocalFile() : QString();
+        if (path.isEmpty() || !QFileInfo(path).isFile() || !isImageFile(path))
+            continue;
+        const QString full = QFileInfo(path).absoluteFilePath();
+        if (m_pictureRefs.contains(full))
+            continue;
+        m_pictureRefs.append(full);
+        ++added;
+    }
+    if (added > 0)
+        emit pictureChanged();
+    return added;
+}
+
+void Backend::removePictureReference(int index) {
+    if (index < 0 || index >= m_pictureRefs.size() || m_pictureState == QLatin1String("working"))
+        return;
+    m_pictureRefs.removeAt(index);
+    emit pictureChanged();
+}
+
+void Backend::clearPictureReferences() {
+    if (m_pictureRefs.isEmpty() || m_pictureState == QLatin1String("working"))
+        return;
+    m_pictureRefs.clear();
+    emit pictureChanged();
+}
+
+void Backend::setPicture(const QString &state, const QString &message, double progress) {
+    if (m_pictureState == state && m_pictureMessage == message && qFuzzyCompare(m_pictureProgress + 2, progress + 2))
+        return;
+    m_pictureState = state;
+    m_pictureMessage = message;
+    m_pictureProgress = progress;
+    emit pictureChanged();
+}
+
+void Backend::makePicture(const QString &text) {
+    const QString described = text.simplified();
+    if (described.isEmpty() || m_pictureState == QLatin1String("working"))
+        return;
+    if (m_busy) {
+        setPicture(m_pictureSteps.isEmpty() ? QStringLiteral("idle") : QStringLiteral("ready"),
+                   QStringLiteral("A model is being made. Pictures can be made when it has finished."));
+        return;
+    }
+    m_engine->stop();  // its memory is needed; it starts again with the next model
+    if (!m_painter->ensureStarted(m_quality)) {
+        setPicture(QStringLiteral("failed"), m_painter->message());
+        return;
+    }
+    m_pictureJob = QStringLiteral("p") + nextId();
+    m_pictureSeed = QRandomGenerator::global()->bounded(1, 1000000);
+    m_pictureSteps.clear();
+    m_pendingChanges.clear();
+    m_pictureState.clear();  // the picture went: tell, whatever the state was
+    setPicture(QStringLiteral("working"), QStringLiteral("Loading the picture model"));
+    QJsonObject command{
+        {QStringLiteral("cmd"), QStringLiteral("picture")},
+        {QStringLiteral("id"), m_pictureJob},
+        {QStringLiteral("prompt"), described},
+        {QStringLiteral("seed"), m_pictureSeed},
+        {QStringLiteral("out"), picturesDir()},
+    };
+    if (!m_pictureRefs.isEmpty())
+        command.insert(QStringLiteral("refs"), QJsonArray::fromStringList(m_pictureRefs));
+    m_painter->send(command);
+}
+
+void Backend::changePicture(const QString &instruction) {
+    const QString asked = instruction.simplified();
+    if (asked.isEmpty() || m_pictureSteps.isEmpty() || m_pictureState == QLatin1String("working"))
+        return;
+    if (m_busy) {
+        setPicture(QStringLiteral("ready"),
+                   QStringLiteral("A model is being made. The picture can be changed when it has finished."));
+        return;
+    }
+    m_engine->stop();
+    if (!m_painter->ensureStarted(m_quality)) {
+        setPicture(QStringLiteral("failed"), m_painter->message());
+        return;
+    }
+    // Every change asked for so far is made again, together, on the picture as first drawn: a change
+    // made on top of a change spoils the picture a little more each time.
+    m_pendingChanges = m_pictureSteps.constLast().changes;
+    m_pendingChanges.append(asked);
+    m_pictureJob = QStringLiteral("p") + nextId();
+    setPicture(QStringLiteral("working"), QStringLiteral("Loading the picture model"));
+    m_painter->send({{QStringLiteral("cmd"), QStringLiteral("change")},
+                     {QStringLiteral("id"), m_pictureJob},
+                     {QStringLiteral("image"), m_pictureSteps.constFirst().path},
+                     {QStringLiteral("instructions"), QJsonArray::fromStringList(m_pendingChanges)},
+                     {QStringLiteral("seed"), m_pictureSeed},
+                     {QStringLiteral("out"), picturesDir()}});
+}
+
+void Backend::undoPictureChange() {
+    if (m_pictureSteps.size() < 2 || m_pictureState == QLatin1String("working"))
+        return;
+    m_pictureSteps.removeLast();
+    m_pictureState.clear();
+    setPicture(QStringLiteral("ready"));
+}
+
+void Backend::cancelPicture() {
+    if (m_pictureState != QLatin1String("working"))
+        return;
+    m_painter->send({{QStringLiteral("cmd"), QStringLiteral("cancel")}, {QStringLiteral("id"), m_pictureJob}});
+}
+
+void Backend::buildFromPicture() {
+    if (m_pictureSteps.isEmpty() || m_pictureState == QLatin1String("working"))
+        return;
+    const QString picture = m_pictureSteps.constLast().path;
+    m_painter->stop();
+    m_pictureSteps.clear();
+    m_pictureState.clear();
+    setPicture(QStringLiteral("idle"));
+    queue(picture, kDefaultSeed);
+}
+
+void Backend::handlePictureEvent(const QJsonObject &event) {
+    const QString kind = event.value(QStringLiteral("event")).toString();
+    if (kind == QLatin1String("fatal")) {
+        setPicture(QStringLiteral("failed"), event.value(QStringLiteral("message")).toString());
+        return;
+    }
+    if (event.value(QStringLiteral("id")).toString() != m_pictureJob)
+        return;
+    if (kind == QLatin1String("progress")) {
+        const int total = event.value(QStringLiteral("total")).toInt();
+        setPicture(QStringLiteral("working"), event.value(QStringLiteral("stage")).toString(),
+                   total > 0 ? event.value(QStringLiteral("step")).toDouble() / total : -1);
+    } else if (kind == QLatin1String("picture")) {
+        m_pictureSteps.append({m_pendingChanges, event.value(QStringLiteral("image")).toString()});
+        m_pendingChanges.clear();
+        m_pictureState.clear();  // a new picture: tell, even from "ready" to "ready"
+        setPicture(QStringLiteral("ready"));
+    } else if (kind == QLatin1String("error")) {
+        m_pendingChanges.clear();
+        setPicture(QStringLiteral("failed"), event.value(QStringLiteral("message")).toString());
+    } else if (kind == QLatin1String("cancelled")) {
+        m_pendingChanges.clear();
+        setPicture(m_pictureSteps.isEmpty() ? QStringLiteral("idle") : QStringLiteral("ready"));
+    }
 }
 
 void Backend::failPending(const QString &message) {
@@ -522,7 +723,7 @@ void Backend::newTake(const QString &id) {
         setStatus(QStringLiteral("No unused seed is available for another take."));
         return;
     }
-    queue(imagePath, seed, m_jobs.at(row).drawing);
+    queue(imagePath, seed);
 }
 
 void Backend::openInBlender(const QString &id) {

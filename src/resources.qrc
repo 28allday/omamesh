@@ -8,5 +8,6 @@
         <file alias="shadowcatcher.frag">shadowcatcher.frag</file>
         <file alias="ViewToolbar.qml">ViewToolbar.qml</file>
         <file alias="DetailsPanel.qml">DetailsPanel.qml</file>
+        <file alias="DescribePane.qml">DescribePane.qml</file>
     </qresource>
 </RCC>

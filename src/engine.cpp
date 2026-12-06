@@ -9,7 +9,11 @@ constexpr int kStderrTailLines = 40;
 constexpr int kQuitGraceMs = 3000;
 }
 
-Engine::Engine(QObject *parent) : QObject(parent) {}
+Engine::Engine(QObject *parent, Kind kind) : QObject(parent), m_kind(kind) {}
+
+bool Engine::running() const {
+    return m_process && m_process->state() != QProcess::NotRunning;
+}
 
 Engine::~Engine() {
     stop();
@@ -77,7 +81,10 @@ bool Engine::ensureStarted(const QString &quality) {
     });
 
     setState(State::Loading, QStringLiteral("Starting img2mesh…"));
-    m_process->start(command, {QStringLiteral("--serve"), QStringLiteral("-q"), quality});
+    if (m_kind == Kind::Pictures)
+        m_process->start(command, {QStringLiteral("--picture-serve")});
+    else
+        m_process->start(command, {QStringLiteral("--serve"), QStringLiteral("-q"), quality});
     return true;
 }
 

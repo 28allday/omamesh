@@ -6,15 +6,18 @@
 #include <QProcessEnvironment>
 #include <QStringList>
 
-// The img2mesh worker: one long-lived `img2mesh --serve` process that keeps the
-// models in VRAM and speaks JSON lines over stdin/stdout.
+// An img2mesh worker: one long-lived process that keeps its models loaded and
+// speaks JSON lines over stdin/stdout. There are two kinds, and they never run
+// together (one graphics card does not hold both): `img2mesh --serve` makes
+// models, `img2mesh --picture-serve` makes the picture a description is built from.
 class Engine : public QObject {
     Q_OBJECT
 
 public:
     enum class State { Off, Loading, Ready, Failed };
 
-    explicit Engine(QObject *parent = nullptr);
+    enum class Kind { Models, Pictures };
+    explicit Engine(QObject *parent = nullptr, Kind kind = Kind::Models);
     ~Engine() override;
 
     State state() const { return m_state; }
@@ -24,6 +27,7 @@ public:
     // to Failed) when no engine command can be found.
     // `quality` is the one the engine loads its models for up front.
     bool ensureStarted(const QString &quality);
+    bool running() const;
     void send(const QJsonObject &command);
     void stop();
 
@@ -43,6 +47,7 @@ private:
     void readStdout();
     void readStderr();
 
+    Kind m_kind;
     QProcess *m_process = nullptr;
     QByteArray m_stdoutBuffer;
     QStringList m_stderrTail;

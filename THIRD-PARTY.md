@@ -43,6 +43,26 @@ which you read and accept on Hugging Face during setup.
 | [FlexGEMM](https://github.com/JeffreyXiang/FlexGEMM) | Jianfeng Xiang | MIT | Sparse convolutions |
 | [Eigen](https://gitlab.com/libeigen/eigen) | Eigen authors | MPL-2.0 | Maths library inside O-Voxel |
 
+### Models from a description (optional)
+
+`omamesh-setup --pictures` adds a picture model, which draws the picture a
+model is then made from, and the program that runs it. All of it allows
+commercial use; the limits above on the 3D step still apply to the models
+made from the pictures.
+
+| Component | By | Licence | Used for |
+|---|---|---|---|
+| [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (with [ggml](https://github.com/ggml-org/ggml)) | leejet and contributors; ggml authors | MIT; the libraries it carries are permissive too, among them libwebp and (on NVIDIA) CUTLASS, both BSD-3-Clause | Running the picture model; built on your computer for your card |
+| [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image), as [4-bit GGUF](https://huggingface.co/QuantStack/Qwen-Image-GGUF) by QuantStack | Alibaba Qwen team | Apache-2.0 | Drawing a picture from a description |
+| [Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511), as [4-bit GGUF](https://huggingface.co/unsloth/Qwen-Image-Edit-2511-GGUF) by Unsloth | Alibaba Qwen team | Apache-2.0 | Changing a picture, and working from reference pictures |
+| Qwen-Image VAE, from [Comfy-Org's repackaging](https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI) | Alibaba Qwen team | Apache-2.0 | Turning the model's result into pixels |
+| [Qwen2.5-VL-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct), as [GGUF](https://huggingface.co/mradermacher/Qwen2.5-VL-7B-Instruct-GGUF) by mradermacher | Alibaba Qwen team | Apache-2.0 | Reading the description, and seeing the picture to change |
+| [Qwen-Image-Lightning](https://huggingface.co/lightx2v/Qwen-Image-Lightning) and [Qwen-Image-Edit-2511-Lightning](https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning) (8-step) | LightX2V | Apache-2.0 | Making a picture in 8 steps instead of 40 |
+
+On an AMD card the picture program is built with your system's own compiler,
+Vulkan headers and shader compiler (`gcc`, `vulkan-headers`, `shaderc`), and
+runs on the system's Vulkan driver.
+
 ### On AMD graphics cards
 
 Setup swaps the GPU parts above for community HIP ports, and xformers for

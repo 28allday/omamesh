@@ -2,9 +2,9 @@
 
 Turn photos into textured 3D models on your own computer. Drop a photo in,
 and a few seconds to a few minutes later it is a model you can turn around,
-check, resize and export for Blender, a game engine or a 3D printer. A
-[drawing](#from-a-drawing) with side, top and front views works too. Nothing
-is uploaded anywhere: the model, Microsoft's
+check, resize and export for Blender, a game engine or a 3D printer. No
+photo? [Type what you want](#from-a-description) and Omamesh draws the
+picture first. Nothing is uploaded anywhere: the model, Microsoft's
 [TRELLIS.2](https://github.com/microsoft/TRELLIS.2), runs on your graphics
 card.
 
@@ -21,7 +21,7 @@ card.
 | Graphics card | **NVIDIA** with 16 GB of video memory (made on an RTX 5060 Ti 16 GB), or **AMD Radeon RX 7000 / 9000** with 16 GB (see [AMD graphics cards](#amd-graphics-cards)) |
 | Driver | NVIDIA 570 or newer; on AMD, the kernel's own amdgpu driver |
 | Memory | 24 GB or more (32 GB is comfortable) |
-| Disk | about 45 GB free in your home folder |
+| Disk | about 45 GB free in your home folder; about 35 GB more for [models from a description](#from-a-description) |
 | System | Omarchy, or another Arch Linux desktop |
 
 Intel graphics aren't supported yet — see
@@ -36,7 +36,7 @@ Installing takes two steps: the app, then the 3D engine it runs.
 open a terminal with **Super + Enter** and install it:
 
 ```sh
-sudo pacman -U ~/Downloads/omamesh-0.3.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ~/Downloads/omamesh-0.4.0-1-x86_64.pkg.tar.zst
 ```
 
 Type your password when asked, and press Enter to confirm.
@@ -76,6 +76,19 @@ If anything fails, the screen shows the last lines and
 Then open Omamesh from the app launcher: press **Super + Space** and type
 **Omamesh**.
 
+**3. Models from a description (optional).** To make a model by typing what
+you want, the engine needs a picture model as well:
+
+```sh
+omamesh-setup --pictures
+```
+
+This builds the program that runs the picture model (5–15 minutes) and
+downloads the model (about 33 GB). No account is needed for it. You can run
+it now or at any later time; photos work without it. On an AMD
+card it first needs three system packages:
+`sudo pacman -S --needed gcc vulkan-headers shaderc`.
+
 ### Building it yourself
 
 If you would rather build the app from source:
@@ -106,8 +119,8 @@ sudo pacman -R omamesh
 rm -rf ~/.local/share/omamesh
 ```
 
-The first removes the app; the second the engine (about 35 GB) and the list of
-models. Your models stay where they were made, beside their photos. The
+The first removes the app; the second the engine (about 35 GB, or about 70 GB
+with the picture model) and the list of models. Your models stay where they were made, beside their photos. The
 Hugging Face token is in `~/.cache/huggingface/token`; delete it too if you
 like.
 
@@ -191,36 +204,41 @@ height, or 100 mm tall if none is set. Exporting and **Open in Blender** need
 | `?` | Keyboard shortcuts |
 | `Ctrl+Q` | Quit |
 
-### From a drawing
+### From a description
 
-A drawing that shows one thing from the side, from above and from the front
-(a three-view, a blueprint, a concept sheet) can take the place of a photo.
+With the picture model set up (`omamesh-setup --pictures`, see
+[Install](#install)), you can type what you want instead of giving a photo.
 
-- Set **Input** to **Drawing**, below the list, and add the sheet as you would
-  a photo. Line drawings and shaded art both work, light on dark or dark on
-  light; a grid, frames, labels and dimension lines around the views are
-  ignored.
-- Omamesh finds the views on the sheet and cuts each one out. With three
-  views the model is made twice, once from all of them together and once
-  from the side view alone, and the one that matches the drawing better is
-  kept: neither way is right for every drawing. This takes about twice as
-  long as a photo.
-- The finished model is set upright and **painted from the drawing**: each
-  part of the surface takes its colour from the view that faces it. A part
-  hidden behind another takes the paint of what is around it.
-- The views it found are shown in the corner of the viewer, where a photo
-  sits, and are kept in a `.views` folder beside the model.
+- Set **Input** to **Describe**, below the list, and type a few words: *a red
+  fishing boat*, *a Sherman tank*, *a brass diving helmet*. Omamesh draws one
+  picture of it, alone on a plain background and seen from a front corner,
+  which is the kind of picture the 3D step is best at. A picture takes about
+  half a minute on an RTX 5060 Ti; the first one takes about a minute longer
+  while the picture model loads.
+- **Change** alters the picture in plain words: *remove the wheels*, *paint it
+  grey*, *show the other side*. Each change takes about a minute. **Undo**
+  takes the last change back.
+- **Add reference…** attaches up to four pictures of your own (or drop them on
+  the window) for the description to work from: *this aircraft in desert
+  camouflage, wheels up*.
+- **Build the 3D model** makes the model from the picture as it now stands, at
+  the quality you have chosen. The pictures and their models are kept in
+  `~/Pictures/Omamesh`.
 
 What to expect:
 
-- The views should be square-on and of the same thing. Three views give the
-  best result; with two, the third side is the model's guess.
-- Light and shadow drawn on the sheet become part of the paint.
-- A small view (often the front) is stretched over the surfaces that face it,
-  and can look soft or streaky there.
-- This is new. It was made and checked on an NVIDIA card; on a Radeon the
-  model is still made from the views, but the painting step may be skipped
-  and the model keeps the texture it was made with.
+- The picture model and the 3D model do not fit on a graphics card together,
+  so one is put away before the other starts. Going from the picture to the
+  model, or back, takes a little longer for that.
+- The picture model knows well-known things by name (an F-4 Phantom, a Huey)
+  but draws them as it likes: an aircraft often comes with its wheels down.
+  Use **Change** to put that right before building.
+- Now and then a picture comes with a border round it, or a change comes out
+  speckled. Omamesh notices and draws it again by itself.
+- The picture model keeps about 17 GB in memory while it works. Close other
+  large programs first.
+- This is new. It was made and checked on an NVIDIA card (RTX 5060 Ti
+  16 GB); on a Radeon it has not been tried yet.
 
 ## Command line
 
@@ -234,11 +252,12 @@ img2mesh -q high -s 7 photo.png    # best quality, a different take
 
 (On a Radeon with less than 20 GB, use `-q standard` for the best quality.)
 
-For a drawing:
+For a description (after `omamesh-setup --pictures`):
 
 ```sh
-img2mesh --drawing sheet.jpg              # a sheet with side, top and front views
-img2mesh --views side.png top.png front.png   # the views as separate pictures: one model
+img2mesh --describe "a red fishing boat"            # a picture, then the model from it
+img2mesh --describe "a red fishing boat" --picture-only   # stop at the picture
+img2mesh --describe "this tank in winter white" tank.jpg  # with a picture of your own to work from
 ```
 
 Other options: `--seed` for a different take, `--faces` and `--texture` for
@@ -286,10 +305,10 @@ explanation on other cards.
 | Where | What |
 |---|---|
 | Beside each photo | The models (`.glb`), takes, snapshots and exports |
-| Beside each drawing | The same, and a `.views` folder with the views found on it |
+| `~/Pictures/Omamesh` | Pictures made from a description, and the models made from them |
 | `~/.local/share/omamesh/library.json` | The list of models |
 | `~/.config/omamesh/` | Window and viewer settings |
-| `~/.local/share/omamesh/engine/` | The engine: its Python, toolchain, model weights and setup log |
+| `~/.local/share/omamesh/engine/` | The engine: its Python, toolchain, model weights and setup log; with `--pictures`, the picture program and picture model too |
 | `~/.cache/huggingface/token` | Your Hugging Face token, saved during setup |
 
 Nothing outside your home folder is touched, and no password is needed for
@@ -306,6 +325,9 @@ short:
   FlexGEMM are MIT.
 - Meta's DINOv3 comes under the DINOv3 Licence, which you accept on Hugging
   Face during setup.
+- The picture model for descriptions (Qwen-Image, Qwen-Image-Edit and their
+  parts) is Apache-2.0, and the program that runs it, stable-diffusion.cpp,
+  is MIT.
 - **NVIDIA's nvdiffrast and nvdiffrec, and the NVIDIA code in CuMesh's cubvh,
   are not free for commercial use**: their
   licences allow use *"for research or evaluation purposes only and not for any

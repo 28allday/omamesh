@@ -1,9 +1,9 @@
 # Maintainer: 28allday
 
 pkgname=omamesh
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
-pkgdesc='Turn photos into textured 3D models on your own NVIDIA or AMD GPU'
+pkgdesc='Turn photos or a description into textured 3D models on your own NVIDIA or AMD GPU'
 arch=('x86_64')
 url='https://github.com/28allday/omamesh'
 license=('MIT')
@@ -15,7 +15,10 @@ options=('!debug')
 # linked against (see there), so they are build dependencies here.
 depends=('hicolor-icon-theme' 'assimp' 'qt6-imageformats'
          'xdg-desktop-portal' 'bash' 'bzip2' 'curl' 'git' 'pciutils' 'tar')
-optdepends=('blender: open models in Blender, and export them')
+optdepends=('blender: open models in Blender, and export them'
+            'gcc: models from a description on AMD cards (builds the picture program)'
+            'vulkan-headers: models from a description on AMD cards'
+            'shaderc: models from a description on AMD cards')
 makedepends=('qt6-base' 'qt6-declarative' 'qt6-quick3d' 'gcc' 'make')
 source=()
 sha256sums=()
@@ -45,7 +48,7 @@ package() {
   /usr/bin/install -Dm755 engine/build-ext.sh "$engine/build-ext.sh"
   /usr/bin/install -Dm755 engine/bin/img2mesh "$engine/bin/img2mesh"
   /usr/bin/install -Dm644 engine/img2mesh.py "$engine/img2mesh.py"
-  /usr/bin/install -Dm644 engine/drawings.py "$engine/drawings.py"
+  /usr/bin/install -Dm644 engine/describe.py "$engine/describe.py"
   /usr/bin/install -Dm644 engine/requirements.lock "$engine/requirements.lock"
   ln -s ../share/omamesh/engine/install.sh "$pkgdir/usr/bin/omamesh-setup"
   ln -s ../share/omamesh/engine/bin/img2mesh "$pkgdir/usr/bin/img2mesh"

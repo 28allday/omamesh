@@ -19,7 +19,6 @@ ItemDelegate {
     required property quaternion orientation
     required property real heightMm
     required property bool hasImage
-    required property var viewUrls
 
     property color textColor
     property color accent

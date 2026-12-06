@@ -25,12 +25,6 @@ QVariant JobModel::data(const QModelIndex &index, int role) const {
     case RotationRole: return job.rotation;
     case HeightMmRole: return job.heightMm;
     case HasImageRole: return !job.imagePath.isEmpty();
-    case ViewUrlsRole: {
-        QVariantList urls;
-        for (const QString &path : job.viewPaths)
-            urls.append(QUrl::fromLocalFile(path));
-        return urls;
-    }
     }
     return {};
 }
@@ -49,7 +43,6 @@ QHash<int, QByteArray> JobModel::roleNames() const {
         {RotationRole, "orientation"},
         {HeightMmRole, "heightMm"},
         {HasImageRole, "hasImage"},
-        {ViewUrlsRole, "viewUrls"},
     };
 }
 

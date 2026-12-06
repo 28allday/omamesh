@@ -25,6 +25,8 @@ ApplicationWindow {
     readonly property bool typing: activeFocusItem !== null && activeFocusItem.cursorPosition !== undefined
     property bool detailsOpen: true
     property bool quitting: false
+    // The describe page is in front: Input is "Describe" and no model has been picked to look at since.
+    property bool composing: backend.input === "describe"
 
     Material.theme: theme.darkMode ? Material.Dark : Material.Light
     Material.accent: win.accent
@@ -62,7 +64,15 @@ ApplicationWindow {
 
     Connections {
         target: backend
-        function onJobAdded(id) { win.select(id) }
+        function onJobAdded(id) {
+            win.composing = false
+            win.select(id)
+        }
+        function onInputChanged() {
+            win.composing = backend.input === "describe"
+            if (win.composing)
+                describePane.focusWords()
+        }
     }
 
     component Key: Shortcut {
@@ -175,6 +185,7 @@ ApplicationWindow {
                         selectionColor: theme.selection
                         selected: ListView.isCurrentItem
                         onClicked: {
+                            win.composing = false
                             jobList.currentIndex = index
                             jobList.forceActiveFocus()
                         }
@@ -207,8 +218,7 @@ ApplicationWindow {
                     rowSpacing: 4
 
                     Label { text: "Input"; color: win.textColor; opacity: 0.7 }
-                    // What added pictures are. A drawing is one sheet with several views of the same
-                    // thing on it (side, top, front): the views are found and followed together.
+                    // What a model is made from: a photo that is added, or words that are typed.
                     Rectangle {
                         Layout.fillWidth: true
                         implicitHeight: 36
@@ -222,7 +232,7 @@ ApplicationWindow {
                             Repeater {
                                 model: [
                                     { value: "photo", label: "Photo" },
-                                    { value: "drawing", label: "Drawing" }
+                                    { value: "describe", label: "Describe" }
                                 ]
                                 delegate: Rectangle {
                                     id: choice
@@ -246,7 +256,12 @@ ApplicationWindow {
                                         color: win.textColor
                                         opacity: choice.chosen ? 1.0 : 0.6
                                     }
-                                    TapHandler { onTapped: backend.input = choice.modelData.value }
+                                    TapHandler {
+                                        onTapped: {
+                                            backend.input = choice.modelData.value
+                                            win.composing = backend.input === "describe"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -318,9 +333,19 @@ ApplicationWindow {
             Layout.fillHeight: true
             spacing: 0
 
+            DescribePane {
+                id: describePane
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                visible: win.composing
+                textColor: win.textColor
+                accent: win.accent
+                lineColor: win.lineColor
+            }
+
             ViewToolbar {
                 Layout.fillWidth: true
-                visible: win.hasModel
+                visible: win.hasModel && !win.composing
                 viewer: viewer
                 detailsOpen: win.detailsOpen
                 textColor: win.textColor
@@ -333,11 +358,11 @@ ApplicationWindow {
                 id: viewer
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                visible: !win.composing
                 pageColor: win.pageColor
                 textColor: win.textColor
                 accent: win.accent
                 imageUrl: win.current ? win.current.imageUrl : ""
-                viewUrls: win.current ? win.current.viewUrls : []
                 glbUrl: win.current ? win.current.glbUrl : ""
                 jobState: win.current ? win.current.jobState : ""
                 stage: win.current ? win.current.stage : ""
@@ -355,12 +380,17 @@ ApplicationWindow {
                 }
             }
 
-            Rectangle { Layout.fillWidth: true; height: 1; color: win.lineColor; visible: win.current !== null }
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: win.lineColor
+                visible: win.current !== null && !win.composing
+            }
 
             RowLayout {
                 Layout.fillWidth: true
                 Layout.margins: 8
-                visible: win.current !== null
+                visible: win.current !== null && !win.composing
                 spacing: 4
 
                 Button {
@@ -423,7 +453,7 @@ ApplicationWindow {
             id: details
             Layout.fillHeight: true
             Layout.preferredWidth: 300
-            visible: win.detailsOpen && win.hasModel
+            visible: win.detailsOpen && win.hasModel && !win.composing
             color: win.sideColor
             jobId: win.currentId
             name: win.current ? win.current.name : ""
@@ -442,7 +472,28 @@ ApplicationWindow {
         anchors.fill: parent
         keys: ["text/uri-list"]
         onDropped: (event) => {
-            if (event.hasUrls && backend.addUrls(event.urls) > 0)
+            if (!event.hasUrls)
+                return
+            if (win.composing) {
+                let refs = []
+                let models = []
+                for (let i = 0; i < event.urls.length; ++i) {
+                    const u = event.urls[i]
+                    if (u.toString().toLowerCase().endsWith(".glb"))
+                        models.push(u)
+                    else
+                        refs.push(u)
+                }
+                let accepted = 0
+                if (refs.length > 0)
+                    accepted += backend.addPictureReferences(refs)
+                if (models.length > 0)
+                    accepted += backend.addUrls(models)
+                if (accepted > 0)
+                    event.acceptProposedAction()
+                return
+            }
+            if (backend.addUrls(event.urls) > 0)
                 event.acceptProposedAction()
         }
 
@@ -457,7 +508,9 @@ ApplicationWindow {
 
             Label {
                 anchors.centerIn: parent
-                text: "Drop photos to make 3D models, or .glb files to open them"
+                text: win.composing
+                    ? "Drop reference images (up to 4), or .glb files to open them"
+                    : "Drop photos to make 3D models, or .glb files to open them"
                 color: win.textColor
                 font.pixelSize: 20
             }

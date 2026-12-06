@@ -11,8 +11,6 @@ Item {
     id: viewer
 
     property url imageUrl
-    // For a model made from a drawing: the views found on it, cut out (side, top, front).
-    property var viewUrls: []
     property url glbUrl
     property string jobState: ""
     property string stage: ""
@@ -280,43 +278,9 @@ Item {
         }
     }
 
-    // A drawing's views stay in the corner for comparison, as a photo does.
-    Row {
-        visible: viewer.showingModel && viewer.viewUrls.length > 1 && !viewer.compare
-        anchors { left: parent.left; top: parent.top; margins: 16 }
-        spacing: 10
-        Repeater {
-            model: parent.visible ? viewer.viewUrls : []
-            delegate: Rectangle {
-                id: tile
-                required property var modelData
-                required property int index
-                width: 112
-                height: 112
-                radius: 4
-                color: "transparent"
-                border.color: Qt.rgba(viewer.textColor.r, viewer.textColor.g, viewer.textColor.b, 0.15)
-                Image {
-                    anchors { fill: parent; margins: 6; bottomMargin: 22 }
-                    source: tile.modelData
-                    fillMode: Image.PreserveAspectFit
-                    asynchronous: true
-                    sourceSize.width: 224
-                }
-                Label {
-                    anchors { left: parent.left; bottom: parent.bottom; leftMargin: 8; bottomMargin: 5 }
-                    text: ["Side", "Top", "Front"][tile.index] || ""
-                    color: viewer.textColor
-                    opacity: 0.6
-                    font.pixelSize: 12
-                }
-            }
-        }
-    }
-
     // The source photo stays in the corner for comparison.
     Rectangle {
-        visible: viewer.showingModel && viewer.hasImage && !viewer.compare && viewer.viewUrls.length < 2
+        visible: viewer.showingModel && viewer.hasImage && !viewer.compare
         anchors { left: parent.left; top: parent.top; margins: 16 }
         width: 112
         height: 112

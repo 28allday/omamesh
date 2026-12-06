@@ -25,6 +25,9 @@ __pycache__/
 /engine/.install-state
 /engine/install.log
 /engine/accelerator
+/engine/sdcpp/
+/engine/picture/
+/engine/picture.log
 
 # Development material stays local
 NOTES.local.md

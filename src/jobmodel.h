@@ -14,10 +14,6 @@ struct Job {
     QString imagePath;
     int seed = 42;
     QString quality;
-    // A drawing in place of a photo: a sheet with several views of one thing.
-    bool drawing = false;
-    // The views the engine found on the drawing, cut out (side, top, front).
-    QStringList viewPaths;
     State state = State::Queued;
     QString stage;
     int step = 0;
@@ -49,7 +45,6 @@ public:
         RotationRole,
         HeightMmRole,
         HasImageRole,
-        ViewUrlsRole,
     };
 
     explicit JobModel(QObject *parent = nullptr);

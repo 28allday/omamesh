@@ -29,8 +29,21 @@ class Backend : public QObject {
     Q_PROPERTY(QString engineState READ engineState NOTIFY engineChanged)
     Q_PROPERTY(QString engineMessage READ engineMessage NOTIFY engineChanged)
     Q_PROPERTY(QString quality READ quality WRITE setQuality NOTIFY qualityChanged)
-    // What added pictures are: "photo", or "drawing" (a sheet with several views of one thing).
+    // What a model is made from: "photo", or "describe" (typed words: a picture is made from them
+    // first, and the model from the picture).
     Q_PROPERTY(QString input READ input WRITE setInput NOTIFY inputChanged)
+    // The picture made from a description: "idle", "working", "ready" (there is one to look at) or
+    // "failed" (pictureMessage says why).
+    Q_PROPERTY(QString pictureState READ pictureState NOTIFY pictureChanged)
+    // The picture as it stands: first drawn from the description, then changed as asked.
+    Q_PROPERTY(QUrl pictureUrl READ pictureUrl NOTIFY pictureChanged)
+    // The changes asked for that the picture now shows, oldest first.
+    Q_PROPERTY(QStringList pictureChanges READ pictureChanges NOTIFY pictureChanged)
+    // Optional reference images attached to the description (up to 4).
+    Q_PROPERTY(QVariantList pictureReferences READ pictureReferences NOTIFY pictureChanged)
+    Q_PROPERTY(QString pictureMessage READ pictureMessage NOTIFY pictureChanged)
+    // 0..1 while the picture is being drawn, -1 while there is nothing to count.
+    Q_PROPERTY(double pictureProgress READ pictureProgress NOTIFY pictureChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(bool exporting READ exporting NOTIFY exportingChanged)
@@ -52,6 +65,12 @@ public:
     void setQuality(const QString &quality);
     QString input() const { return m_input; }
     void setInput(const QString &input);
+    QString pictureState() const { return m_pictureState; }
+    QUrl pictureUrl() const;
+    QStringList pictureChanges() const;
+    QVariantList pictureReferences() const;
+    QString pictureMessage() const { return m_pictureMessage; }
+    double pictureProgress() const { return m_pictureProgress; }
     QString status() const { return m_status; }
     bool busy() const { return m_busy; }
     bool exporting() const { return m_exporter.busy(); }
@@ -68,6 +87,8 @@ public:
     // The size of the model's box once turned by `rotation`.
     static QVector3D rotatedExtent(const QVector3D &min, const QVector3D &max,
                                    const QQuaternion &rotation);
+    // Where pictures made from descriptions (and so their models) are kept.
+    static QString picturesDir();
     // A usable file name from what the user typed, or empty if there's none.
     static QString cleanName(const QString &name);
     static QString formatBytes(qint64 bytes);
@@ -95,7 +116,20 @@ public:
     Q_INVOKABLE void openInBlender(const QString &id);
     Q_INVOKABLE void showInFolder(const QString &id);
     Q_INVOKABLE void restartEngine();
-
+    // Makes a picture of what `text` describes. The 3D engine is stopped first: the picture model and
+    // the 3D models do not fit on one graphics card together. Refused while a model is being made.
+    Q_INVOKABLE void makePicture(const QString &text);
+    Q_INVOKABLE void openReferenceDialog();
+    Q_INVOKABLE int addPictureReferences(const QVariantList &urls);
+    Q_INVOKABLE void removePictureReference(int index);
+    Q_INVOKABLE void clearPictureReferences();
+    Q_INVOKABLE void cancelPicture();
+    // Redraws the picture with one more change ("remove the wheels", "paint it grey").
+    Q_INVOKABLE void changePicture(const QString &instruction);
+    // Back to the picture as it was before the last change.
+    Q_INVOKABLE void undoPictureChange();
+    // The picture is right: the picture model goes, and the model is made from the picture.
+    Q_INVOKABLE void buildFromPicture();
     // Turns the model a quarter (or any) turn about "x", "y" or "z".
     Q_INVOKABLE void rotate(const QString &id, const QString &axis, double degrees);
     Q_INVOKABLE void resetOrientation(const QString &id);
@@ -113,6 +147,7 @@ signals:
     void engineChanged();
     void qualityChanged();
     void inputChanged();
+    void pictureChanged();
     void statusChanged();
     void busyChanged();
     void exportingChanged();
@@ -122,10 +157,12 @@ signals:
     void failed(const QString &message);
 
 private:
-    QString queue(const QString &imagePath, int seed, bool drawing);
+    QString queue(const QString &imagePath, int seed);
     QString addModel(const QString &glbPath);
     void submit(int row);
     void handleEvent(const QJsonObject &event);
+    void handlePictureEvent(const QJsonObject &event);
+    void setPicture(const QString &state, const QString &message = QString(), double progress = -1);
     void failPending(const QString &message);
     void refreshBusy();
     void setStatus(const QString &status);
@@ -135,8 +172,10 @@ private:
     const GlbInfo &glbInfo(const QString &path);
 
     PortalFileChooser *m_chooser;
+    PortalFileChooser *m_refChooser;
     PortalFileChooser *m_saver;
     Engine *m_engine;
+    Engine *m_painter;
     Exporter m_exporter;
     JobModel m_jobs;
     QSortFilterProxyModel m_visible;
@@ -145,6 +184,19 @@ private:
     QString m_filter;
     QString m_quality;
     QString m_input = QStringLiteral("photo");
+    QString m_pictureState = QStringLiteral("idle");
+    QString m_pictureMessage;
+    // The picture after each change so far: [0] is as first drawn, the last is what shows.
+    struct PictureStep {
+        QStringList changes;
+        QString path;
+    };
+    QList<PictureStep> m_pictureSteps;
+    QStringList m_pictureRefs;
+    QStringList m_pendingChanges;
+    int m_pictureSeed = 1;
+    QString m_pictureJob;
+    double m_pictureProgress = -1;
     QString m_status;
     bool m_busy = false;
     int m_nextId = 1;

@@ -3,6 +3,8 @@
 #
 #   omamesh-setup            set up, or update after a new Omamesh version
 #   omamesh-setup --no-test  skip the test model at the end
+#   omamesh-setup --pictures also set up "Describe": models from a typed
+#                            description (a picture model, ~33 GB more)
 #
 # Everything lands in one folder: ~/.local/share/omamesh/engine when installed
 # from the package, or beside this script in a writable checkout. It gets its
@@ -14,6 +16,8 @@
 # Environment: IMG2MESH_HOME picks another folder; IMG2MESH_HF_HOME reuses a
 # model cache elsewhere (the weights are ~17 GB); MAX_JOBS sets parallel
 # compiler jobs for the GPU extensions.
+#
+# Once --pictures has been asked for, later runs keep that part up to date too.
 
 set -eo pipefail
 
@@ -73,14 +77,21 @@ ROCM_REPOS=(
     "ext/FlexGEMM-rocm https://github.com/Cardboard-box-a/FlexGEMM-rocm.git 2a92675"
 )
 
+# The program that runs the picture model for "Describe" (--pictures): built
+# here for this card, CUDA on NVIDIA and Vulkan on AMD.
+SDCPP="https://github.com/leejet/stable-diffusion.cpp.git 532d2c1"
+MIN_DISK_GB_PICTURES=36  # the picture models ~33 GB, the program's build ~2 GB
+
 # The image encoder TRELLIS.2 uses is gated on Hugging Face (Meta's licence).
 DINOV3=facebook/dinov3-vitl16-pretrain-lvd1689m
 
 RUN_TEST=1
+WANT_PICTURES=0
 for arg in "$@"; do
     case $arg in
         --no-test) RUN_TEST=0 ;;
-        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --pictures) WANT_PICTURES=1 ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
     esac
 done
@@ -428,6 +439,86 @@ download_weights() {
     mark_done weights
 }
 
+# ---------------------------------------------------------------- pictures
+# "Describe" needs a picture model and the program that runs it. Neither is
+# used for photos, so they are only set up when asked for.
+pictures_wanted() {
+    done_before pictures-wanted && WANT_PICTURES=1
+    [ "$WANT_PICTURES" = 1 ] || return 1
+    done_before pictures-wanted || mark_done pictures-wanted
+}
+
+# configure_picture_program <build folder> <C compiler> <C++ compiler> <cmake options…>
+configure_picture_program() {
+    local dir=$1 cc=$2 cxx=$3; shift 3
+    rm -rf "$dir"
+    env CC="$cc" CXX="$cxx" CONDA_PREFIX="$ROOT/env" CUDA_HOME="$ROOT/env" \
+        "$ROOT/env/bin/cmake" -S sdcpp/src -B "$dir" -G Ninja -DCMAKE_MAKE_PROGRAM="$ROOT/env/bin/ninja" \
+        -DCMAKE_BUILD_TYPE=Release -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBM=OFF -DGGML_CCACHE=OFF "$@"
+}
+
+build_picture_program() {
+    local url rev key dir
+    read -r url rev <<<"$SDCPP"
+    key="picture-program-$(fingerprint "$SDCPP" "$ACCEL")"
+    done_before "$key" && return
+    step "Building the picture program (stable-diffusion.cpp) for this card"
+    info "${dim}5-15 minutes; progress goes to install.log${off}"
+    if [ "$ACCEL" != cuda ]; then
+        # The Vulkan build is made with the system's own compiler and Vulkan
+        # files, so the program runs on the system's Vulkan driver as it is.
+        [ -x /usr/bin/gcc ] && [ -x /usr/bin/g++ ] && command -v glslc >/dev/null \
+            && [ -e /usr/include/vulkan/vulkan.h ] \
+            || die "Building the picture program for an AMD card needs a compiler, Vulkan's headers and its
+    shader compiler. On Omarchy/Arch: sudo pacman -S --needed gcc vulkan-headers shaderc
+    Then run this again."
+    fi
+    mkdir -p sdcpp
+    if [ ! -d sdcpp/src/.git ]; then
+        quietly with_retries git clone --quiet "$url" sdcpp/src
+    elif ! git -C sdcpp/src cat-file -e "$rev^{commit}" 2>/dev/null; then
+        quietly with_retries git -C sdcpp/src fetch --quiet origin
+    fi
+    quietly git -C sdcpp/src checkout --quiet "$rev"
+    quietly with_retries git -C sdcpp/src submodule update --init --recursive --quiet
+    if [ "$ACCEL" = cuda ]; then
+        dir=sdcpp/build-cuda
+        PATH="$ROOT/env/bin:$PATH" quietly configure_picture_program "$dir" \
+            "$ROOT/env/bin/x86_64-conda-linux-gnu-gcc" "$ROOT/env/bin/x86_64-conda-linux-gnu-g++" \
+            -DSD_CUDA=ON -DCMAKE_PREFIX_PATH="$ROOT/env" -DCUDAToolkit_ROOT="$ROOT/env" \
+            -DCMAKE_CUDA_COMPILER="$ROOT/env/bin/nvcc"
+        PATH="$ROOT/env/bin:$PATH" quietly "$ROOT/env/bin/cmake" --build "$dir" --target sd-server -j "$(nproc)"
+    else
+        dir=sdcpp/build
+        quietly configure_picture_program "$dir" /usr/bin/gcc /usr/bin/g++ -DSD_VULKAN=ON
+        quietly "$ROOT/env/bin/cmake" --build "$dir" --target sd-server -j "$(nproc)"
+    fi
+    [ -x "$dir/bin/sd-server" ] || die "The picture program was built but is not where it should be; see $LOG"
+    mark_done "$key"
+}
+
+download_picture_models() {
+    # (the list of files is in describe.py; a version with another list fetches the difference)
+    local key; key="picture-models-$(fingerprint "$(grep -E '^[A-Z_]+ = \("' "$CODE/describe.py")")"
+    done_before "$key" && return
+    step "Downloading the picture models (~33 GB)"
+    info "${dim}into $ROOT/picture; resumes if interrupted${off}"
+    local disk_gb
+    disk_gb=$(df --output=avail -BG "$ROOT" | tail -1 | tr -dc 0-9)
+    [ "$disk_gb" -ge "$MIN_DISK_GB_PICTURES" ] || [ -d "$ROOT/picture" ] \
+        || die "The picture models need about ${MIN_DISK_GB_PICTURES} GB of free disk space here; there's ${disk_gb} GB."
+    echo "### $ENGINE --download-pictures" >> "$LOG"
+    with_retries "$ENGINE" --download-pictures 2>>"$LOG" | sed 's/^/    /' \
+        || die "The picture models could not be downloaded. The full output is in $LOG"
+    mark_done "$key"
+}
+
+set_up_pictures() {
+    pictures_wanted || return 0
+    build_picture_program
+    download_picture_models
+}
+
 # ---------------------------------------------------------------- finish
 link_command() {
     # A model cache kept elsewhere: point ./hf at it so bin/img2mesh finds it.
@@ -479,10 +570,17 @@ main() {
     download_weights
     link_command
     smoke_test
+    set_up_pictures
     rm -rf "$TMPDIR"
     step "${green}Done.${off}"
     info "Open Omamesh from the app launcher and drop a photo in, or from a terminal:"
     info "  img2mesh photo.jpg        (writes photo.glb beside it; img2mesh --help for more)"
+    if [ "$WANT_PICTURES" = 1 ]; then
+        info "Describe is ready too: choose Describe in Omamesh and type what you want, or:"
+        info "  img2mesh --describe \"a red fishing boat\""
+    else
+        info "To make models from a typed description as well: omamesh-setup --pictures"
+    fi
     info "The engine lives in $ROOT"
 }
 

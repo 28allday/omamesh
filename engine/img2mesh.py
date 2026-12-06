@@ -1,5 +1,8 @@
 """img2mesh: turn a single image into a textured 3D model (.glb) with TRELLIS.2.
 
+With no image at all, `--describe "a red fishing boat"` first makes a picture of what the words describe
+(describe.py), then the model from that picture.
+
 Run through the `img2mesh` launcher, which sets up the environment.
 
 `img2mesh --serve` keeps the models loaded and takes jobs as JSON lines on
@@ -7,15 +10,11 @@ stdin, answering with JSON lines on stdout (this is what the omamesh app uses):
 
   in:  {"cmd": "generate", "id": "1", "image": "/abs/photo.jpg", "out": "/abs/dir",
         "quality": "standard", "seed": 42, "faces": 500000, "texture": 2048}
-       A drawing in place of a photo: add "drawing": true when "image" is a sheet with several views of
-       one thing on it (side, top, front), or give the views themselves as "views": ["/abs/side.png", ...].
-       "combine": "turns" (default) or "average" says how the views are followed together.
        {"cmd": "cancel", "id": "1"}
        {"cmd": "quit"}
   out: {"event": "loading"} {"event": "ready"}
        {"event": "progress", "id": "1", "stage": "Texture", "step": 3, "total": 12}
-       {"event": "done", "id": "1", "glb": "/abs/dir/photo.glb", "seconds": 41.2, "vram": 9.8,
-        "views": []}   (for a drawing: the views found on it, cut out, as files: side, top, front)
+       {"event": "done", "id": "1", "glb": "/abs/dir/photo.glb", "seconds": 41.2, "vram": 9.8}
        {"event": "error", "id": "1", "message": "..."}  {"event": "cancelled", "id": "1"}
        {"event": "fatal", "message": "..."}
 """
@@ -92,6 +91,11 @@ MESH_FREE_GB = 5.0
 # Radeon (its biggest layer wants one 3.2 GB block that fragmentation never
 # leaves free); 24 GB cards have room to spare.
 ROCM_HIGH_MIN_VRAM_GB = 20
+# How firmly the paint follows the picture. TRELLIS.2 ships with 1 (the picture is a suggestion): the paint
+# comes out mottled, with soft edges to its colours and smudged markings. At 3 the same model, in the same
+# time, paints clean areas with crisp edges and readable markings; higher values or pushing shape CFG below
+# t=0.6 over-extrude 2D photo shading into lumpy geometry and blotchy paint on real photos.
+TEXTURE = {"guidance_strength": 3.0}
 STAGES = {
     "Sampling sparse structure": "Shape layout",
     "Sampling shape SLat": "Shape detail",
@@ -189,6 +193,32 @@ def load_pipeline(on_step, quality):
         return fill_holes(self, *args, **kwargs)
 
     Mesh.fill_holes = roomy_fill_holes
+
+    # A big or intricate thing fills far more of the working grid than most, and a sampling stage then does
+    # not fit beside the models kept on the card for speed. That stage is run again with every model waiting
+    # in RAM (each is brought onto the card only for its own stage): slower, and it fits, and the stages
+    # already done are not thrown away.
+    def roomy(name):
+        stage = getattr(pipeline, name)
+
+        def with_room(*args, **kwargs):
+            import gc
+            import torch
+            try:
+                return stage(*args, **kwargs)
+            except torch.OutOfMemoryError:
+                pass                                              # (retried below: an exception being handled
+            on_step("Making room", 0, 0)                          #  holds on to the memory it ran out of)
+            _park(pipeline)
+            gc.collect()
+            torch.cuda.empty_cache()
+            return stage(*args, **kwargs)
+
+        setattr(pipeline, name, with_room)
+
+    for name in ("sample_sparse_structure", "sample_shape_slat", "sample_shape_slat_cascade", "sample_tex_slat"):
+        if hasattr(pipeline, name):
+            roomy(name)
     # A saved quality this GPU can't make still starts the engine; jobs at that
     # quality are refused one by one (see generate).
     use_quality(pipeline, "standard" if unavailable(quality) else quality)
@@ -358,6 +388,9 @@ def resident(pipeline):
 # Separate bits of the cut-out smaller than this share of the main object are
 # specks (dust, spray, stray pixels); left in, each becomes a floating fragment.
 SPECK_SHARE = 0.01
+# Keep up to this size before cropping the subject so high-res photos feed DINOv3 real 1024px detail
+# instead of an upscaled crop from a pre-shrunk frame.
+CUT_MAX_SIZE = 2048
 
 
 def cut_out(pipeline, image):
@@ -367,9 +400,8 @@ def cut_out(pipeline, image):
     from scipy import ndimage
 
     if image.mode != "RGBA" or image.getextrema()[3][0] == 255:
-        # The same steps as the pipeline's own preprocess_image.
         image = image.convert("RGB")
-        scale = min(1, 1024 / max(image.size))
+        scale = min(1, CUT_MAX_SIZE / max(image.size))
         if scale < 1:
             image = image.resize((int(image.width * scale), int(image.height * scale)),
                                  Image.Resampling.LANCZOS)
@@ -387,51 +419,40 @@ def cut_out(pipeline, image):
     return Image.fromarray(rgba)
 
 
-def cut_out_anywhere(pipeline):
-    """A background remover for several pictures in a row (the views on a sheet): on the GPU while there is
-    room beside the pinned models, and on the processor from then on (slower, but it cannot run out)."""
-    import torch
+def prepare_image(image):
+    """Crop an RGBA cut-out tightly around the object at full resolution, then fit to <= 1024px on black.
+
+    TRELLIS.2's own preprocess_image shrinks the whole frame to 1024px BEFORE cropping, which discards
+    resolution whenever the object does not fill the photo. Cropping first keeps real detail for DINOv3."""
+    import numpy as np
     from PIL import Image
 
-    state = {"cpu": None}
-
-    def on_cpu(image):
-        if state["cpu"] is None:
-            gpu = _module(pipeline.rembg_model)
-            with _no_init():
-                copy = type(gpu)(gpu.config)
-            copy.load_state_dict({k: v.detach().cpu() for k, v in gpu.state_dict().items()})
-            state["cpu"] = copy.float().eval()
-        image = image.convert("RGB")
-        size = image.size
-        with torch.no_grad():
-            pred = state["cpu"](pipeline.rembg_model.transform_image(image).unsqueeze(0))[-1].sigmoid()[0, 0]
-        mask = Image.fromarray((pred.numpy() * 255).astype("uint8")).resize(size)
-        image.putalpha(mask)
-        return image
-
-    def cut(image):
-        if state["cpu"] is None:
-            try:
-                return cut_out(pipeline, image)
-            except torch.OutOfMemoryError:
-                torch.cuda.empty_cache()
-        return on_cpu(image)
-    return cut
+    rgba = np.array(image.convert("RGBA"))
+    alpha = rgba[..., 3]
+    pts = np.argwhere(alpha > 0.8 * 255)
+    if len(pts) == 0:
+        pts = np.argwhere(alpha > 0)
+    if len(pts) > 0:
+        y0, x0 = int(pts[:, 0].min()), int(pts[:, 1].min())
+        y1, x1 = int(pts[:, 0].max()), int(pts[:, 1].max())
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        size = max(x1 - x0, y1 - y0)
+        box = (int(cx - size // 2), int(cy - size // 2), int(cx + size // 2), int(cy + size // 2))
+        image = image.convert("RGBA").crop(box)
+    if max(image.size) > 1024:
+        scale = 1024 / max(image.size)
+        image = image.resize((max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+                             Image.Resampling.LANCZOS)
+    arr = np.array(image.convert("RGBA"), dtype=np.float32) / 255.0
+    rgb = arr[..., :3] * arr[..., 3:4]
+    return Image.fromarray((rgb * 255).astype(np.uint8))
 
 
 def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed=42,
              faces=500_000, texture=2048, keep_background=False, video=False,
-             on_stage=lambda stage: None, views=None, drawing=False, combine="turns"):
-    """Run one image through the pipeline; returns (glb_path, seconds, peak_vram_gb).
-
-    A drawing in place of a photo: `drawing=True` when the image is a sheet with several views of one thing
-    on it, or `views` = the views as separate pictures (the model is named after `image_path`). The model
-    then follows the views (see drawings.py), and a sheet's model is painted from the sheet."""
+             on_stage=lambda stage: None):
+    """Run one image through the pipeline; returns (glb_path, seconds, peak_vram_gb)."""
     import torch
-    from PIL import Image
-
-    import drawings
 
     reason = unavailable(quality)
     if reason:
@@ -441,95 +462,46 @@ def generate(pipeline, image_path: Path, out_dir: Path, quality="standard", seed
     glb_path = out_dir / f"{stem}.glb"
     start = time.time()
     torch.cuda.reset_peak_memory_stats()
-    pipeline.last_views, pipeline.last_fit, pipeline.last_way = [], None, None
-
-    def once(to, several=None, only=None):
-        _model(pipeline, image_path, to, quality, seed, faces, texture, keep_background, video, on_stage,
-               several, only, combine)
-
-    found = None
-    if drawing:
-        if pipeline.quality != quality:
-            on_stage("Loading models")
-            use_quality(pipeline, quality)
-        on_stage("Finding the views")
-        found = drawings.split_sheet(Image.open(image_path), cut_out_anywhere(pipeline))
-    if found:
-        # the views, kept beside the model for whoever shows it
-        folder = out_dir / f"{stem}.views"
-        folder.mkdir(exist_ok=True)
-        for name, picture in found:
-            picture.save(folder / f"{name}.png")
-        pipeline.last_views = [str(folder / f"{name}.png") for name, _ in found]
-        several = [pipeline.preprocess_image(picture) for _, picture in found]
-        if len(found) == 3:
-            # No one way of following the views is right for every drawing: all of them together can mangle a
-            # shape that the side view alone gets right, and one view alone invents what it cannot see. With
-            # a drawing to judge by, the model is made both ways, each as a whole job (so the card's memory is
-            # managed as between any two jobs), and the one that matches the three views better is kept.
-            import numpy as np
-            import trimesh
-
-            alphas = {name: np.asarray(picture.convert("RGBA"))[..., 3] for name, picture in found}
-            tries = []
-            for tag, label, only in (("side", "the side view", [0]), ("all", "all the views", None)):
-                on_stage(f"Shape from {label}")
-                trial = out_dir / f".{stem}.{tag}.glb"
-                once(trial, several, only)
-                made = trimesh.load(trial)
-                made = made.dump(concatenate=True) if isinstance(made, trimesh.Scene) else made
-                score = drawings.frame_fit(np.asarray(made.vertices), alphas, 96)[0]
-                print(f"\n  shape from {label}: matches the drawing {score / 3:.0%}", flush=True)
-                tries.append((score, label, trial))
-                del made
-            tries.sort(key=lambda t: -t[0])
-            pipeline.last_way = tries[0][1]
-            tries[0][2].replace(glb_path)
-            for _, _, trial in tries[1:]:
-                trial.unlink(missing_ok=True)
-            on_stage("Painting from the drawing")
-            torch.cuda.empty_cache()
-            try:
-                pipeline.last_fit = drawings.repaint(glb_path, dict(found))
-            except Exception:                                     # the model stands as it is, with its own texture
-                traceback.print_exc()
-        else:
-            once(glb_path, several)
-    elif views:
-        on_stage("Removing background")
-        if pipeline.quality != quality:
-            use_quality(pipeline, quality)
-        once(glb_path, [pipeline.preprocess_image(cut_out(pipeline, Image.open(v))) for v in views])
-    else:
-        once(glb_path)                                             # a photo (or a sheet with no separate views)
+    _model(pipeline, image_path, glb_path, quality, seed, faces, texture, keep_background, video, on_stage)
     torch.cuda.empty_cache()
     return glb_path, time.time() - start, torch.cuda.max_memory_allocated() / 2**30
 
 
-def _model(pipeline, image_path, glb_path, quality, seed, faces, texture, keep_background, video, on_stage,
-           several=None, only=None, combine="turns"):
-    """One model, from one picture or from `several` prepared views (`only`: just these of them), to glb_path."""
+def _model(pipeline, image_path, glb_path, quality, seed, faces, texture, keep_background, video, on_stage):
+    """One model, from one picture, to glb_path."""
     import torch
     from PIL import Image
     import o_voxel
 
-    import drawings
-
     if pipeline.quality != quality:
         on_stage("Loading models")
         use_quality(pipeline, quality)
-    if several and len(several) > 1:
-        with drawings.together(pipeline, several, combine, only=only):
-            mesh = pipeline.run(several[0], seed=seed, pipeline_type=QUALITY[quality],
-                                preprocess_image=False)[0]
-    else:
-        image = several[0] if several else Image.open(image_path)
-        if not several and not keep_background:
+    def run():
+        image = Image.open(image_path)
+        if not keep_background:
             on_stage("Removing background")
-            # With transparency present, preprocess_image only crops and centres.
-            image = pipeline.preprocess_image(cut_out(pipeline, image))
-        mesh = pipeline.run(image, seed=seed, pipeline_type=QUALITY[quality],
-                            preprocess_image=False)[0]
+            image = prepare_image(cut_out(pipeline, image))
+        else:
+            image = prepare_image(image)
+        return pipeline.run(image, seed=seed, pipeline_type=QUALITY[quality], preprocess_image=False,
+                            tex_slat_sampler_params=TEXTURE)[0]
+
+    try:
+        mesh = run()
+    except torch.OutOfMemoryError:
+        mesh = None                                               # (retried below, once the failure is let go)
+    if mesh is None:
+        # The stages make room for themselves (load_pipeline); this is for what is left, decoding: the whole
+        # model once more with nothing kept on the card.
+        import gc
+
+        on_stage("Making room")
+        if pipeline.quality != quality:
+            use_quality(pipeline, quality)                        # (the samplers go once decoding starts)
+        _park(pipeline)
+        gc.collect()
+        torch.cuda.empty_cache()
+        mesh = run()
     mesh.simplify(16_777_216)  # nvdiffrast limit
 
     if video:
@@ -548,9 +520,10 @@ def _model(pipeline, image_path, glb_path, quality, seed, faces, texture, keep_b
     on_stage("Building mesh")
     if quality in PARK_BEFORE_MESH or torch.cuda.mem_get_info()[0] < MESH_FREE_GB * 2**30:
         _park(pipeline)
+    _hand_back_before_simplify()
     # CuMesh allocates outside PyTorch, so hand back what torch has cached.
     torch.cuda.empty_cache()
-    glb =o_voxel.postprocess.to_glb(
+    glb = o_voxel.postprocess.to_glb(
         vertices=mesh.vertices,
         faces=mesh.faces,
         attr_volume=mesh.attrs,
@@ -569,6 +542,30 @@ def _model(pipeline, image_path, glb_path, quality, seed, faces, texture, keep_b
     glb.export(glb_path)
     del mesh, glb
     torch.cuda.empty_cache()
+
+
+def _hand_back_before_simplify():
+    """Have CuMesh's simplify step start with the graphics memory torch is only keeping in reserve.
+
+    Building the mesh remeshes it first, with torch, and a detailed thing (a tank with its tracks and wheels)
+    comes out of that at 20 million faces and more. Torch keeps the memory that took, about 9 GB on such a
+    mesh, for its own next use; CuMesh, which simplifies those faces straight after, allocates outside torch
+    and found under 3 GB free on a 16 GB card: "out of memory" at any quality, with nothing else on the card."""
+    import gc
+    import cumesh
+    import torch
+
+    if getattr(cumesh.CuMesh.simplify, "hands_back", False):
+        return
+    simplify = cumesh.CuMesh.simplify
+
+    def simplify_with_room(self, *args, **kwargs):
+        gc.collect()
+        torch.cuda.empty_cache()
+        return simplify(self, *args, **kwargs)
+
+    simplify_with_room.hands_back = True
+    cumesh.CuMesh.simplify = simplify_with_room
 
 
 def download():
@@ -647,11 +644,8 @@ def serve(quality):
                 quality=msg.get("quality", "standard"), seed=int(msg.get("seed", 42)),
                 faces=int(msg.get("faces", 500_000)), texture=int(msg.get("texture", 2048)),
                 on_stage=lambda stage: on_step(stage, 0, 0),
-                views=[Path(v) for v in msg.get("views") or []], drawing=bool(msg.get("drawing")),
-                combine=msg.get("combine", "turns"),
             )
-            emit("done", id=job_id, glb=str(glb), seconds=round(seconds, 1), vram=round(vram, 1),
-                 views=getattr(pipeline, "last_views", []))
+            emit("done", id=job_id, glb=str(glb), seconds=round(seconds, 1), vram=round(vram, 1))
         except Cancelled:
             emit("cancelled", id=job_id)
         except QualityUnavailable as e:
@@ -665,6 +659,32 @@ def serve(quality):
             import torch
             torch.cuda.empty_cache()
             _trim_ram()
+
+
+def picture_of(text, seed, out_dir, refs=None):
+    """A picture of what `text` describes (optionally guided by `refs`), for the model to be made from.
+    The picture model is loaded, used and gone again before this returns: it and the 3D models do not fit on
+    one graphics card together."""
+    import describe
+
+    painter = describe.Painter()
+    print("Loading the picture model…", flush=True)
+    try:
+        painter.start("change" if refs else "draw")
+    except describe.NotSetUp as e:
+        sys.exit(f"img2mesh: {e}")
+    started = time.time()
+
+    def on_step(stage, step, total):
+        clock = f"[{time.time() - started:5.0f}s]"
+        print(f"\r  {clock} {stage}: {step}/{total}" if total else f"\n  {clock} {stage}…", end="", flush=True)
+
+    try:
+        path = painter.picture(text, seed, out_dir, on_step, refs=refs)
+    finally:
+        painter.stop()
+    print(f"\n  wrote {path} in {time.time() - started:.0f}s", flush=True)
+    return path
 
 
 def parse_args():
@@ -683,14 +703,16 @@ def parse_args():
     p.add_argument("--video", action="store_true", help="also render a turntable .mp4")
     p.add_argument("--keep-background", action="store_true",
                    help="skip background removal (image already has transparency)")
-    p.add_argument("--drawing", action="store_true",
-                   help="each image is a sheet with several views of one thing (side, top, front)")
-    p.add_argument("--views", action="store_true",
-                   help="the images are views of ONE thing: make one model from them together")
-    p.add_argument("--combine", choices=["turns", "average"], default="turns",
-                   help="how several views are followed together (default: turns)")
     p.add_argument("--download", action="store_true",
                    help="download the models (~17 GB) and exit")
+    p.add_argument("--describe", metavar="TEXT",
+                   help="no image: make a picture of what TEXT describes, then the model from that picture")
+    p.add_argument("--picture-only", action="store_true",
+                   help="with --describe: stop once the picture is made")
+    p.add_argument("--download-pictures", action="store_true",
+                   help="download the picture models for --describe (~33 GB) and exit")
+    p.add_argument("--picture-serve", action="store_true",
+                   help="keep the picture model loaded and take JSON jobs on stdin (for apps)")
     p.add_argument("--serve", action="store_true",
                    help="keep models loaded and take JSON jobs on stdin (for apps)")
     return p.parse_args()
@@ -702,6 +724,19 @@ def main():
         return download()
     if args.serve:
         sys.exit(serve(args.quality))
+    if args.download_pictures:
+        import describe
+        return describe.download()
+    if args.picture_serve:
+        import describe
+        sys.exit(describe.serve())
+    if args.describe:
+        missing_refs = [str(i) for i in args.images if not i.is_file()]
+        if missing_refs:
+            sys.exit(f"img2mesh: not found: {', '.join(missing_refs)}")
+        args.images = [picture_of(args.describe, args.seed, args.out or Path.cwd(), refs=args.images or None)]
+        if args.picture_only:
+            return
     if not args.images:
         sys.exit("img2mesh: give at least one image (or --serve)")
     missing = [str(i) for i in args.images if not i.is_file()]
@@ -725,15 +760,13 @@ def main():
     gpu, ram = resident(pipeline)
     print(f"  models: {gpu:.1f} GB kept on the GPU, {ram:.1f} GB in RAM, "
           f"loaded in {time.time() - started:.0f}s", flush=True)
-    jobs = [(args.images[0], args.images)] if args.views else [(i, None) for i in args.images]
-    for image_path, views in jobs:
+    for image_path in args.images:
         out_dir = args.out or image_path.parent
         print(f"\n{image_path.name} → {out_dir}  ({args.quality})", flush=True)
         glb, seconds, vram = generate(
             pipeline, image_path, out_dir, args.quality, args.seed, args.faces,
             args.texture, args.keep_background, args.video,
             on_stage=lambda stage: on_step(stage, 0, 0),
-            views=views, drawing=args.drawing, combine=args.combine,
         )
         print(f"\n  wrote {glb} in {seconds:.0f}s, peak VRAM {vram:.1f} GB", flush=True)
 
